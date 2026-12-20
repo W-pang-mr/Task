@@ -15,7 +15,10 @@ import db
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
-LINK = re.compile(r"t\.me/(\+|joinchat/)?([\w-]+)")
+LINK = re.compile(r"(?:https?://)?(?:t|telegram)\.me/(\+|joinchat/)?([A-Za-z0-9_-]+)")
+USERNAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")
+SKIP_NAMES = {"share", "addstickers", "addemoji", "addtheme", "setlanguage", "proxy",
+              "socks", "c", "addlist", "boost", "giftcode", "invoice", "login", "iv", "m"}
 ALLOWED = {"start", "send", "wait", "join_channels", "click_button"}
 
 
@@ -77,7 +80,9 @@ async def last_msg(client, bot):
     return msgs[0] if msgs else None
 
 
-async def join_from_message(client, msg):
+async def join_from_message(client, msg) -> list[str]:
+    """جوین کانال‌ها؛ لینک نامعتبر رد می‌شه و توی notes میاد."""
+    notes = []
     urls = set()
     for row in msg.buttons or []:
         for b in row:
@@ -93,8 +98,13 @@ async def join_from_message(client, msg):
         if not m:
             continue
         invite, name = m.group(1), m.group(2)
-        if not invite and name.lower().endswith("bot"):
-            continue
+        if not invite:
+            low = name.lower()
+            if low in SKIP_NAMES or low.endswith("bot"):
+                continue
+            if not USERNAME.fullmatch(name):
+                notes.append(f"رد شد: {name}")
+                continue
         try:
             if invite:
                 await client(ImportChatInviteRequest(name))
@@ -102,7 +112,12 @@ async def join_from_message(client, msg):
                 await client(JoinChannelRequest(name))
         except UserAlreadyParticipantError:
             pass
+        except FloodWaitError:
+            raise
+        except Exception as e:
+            notes.append(f"{name}: {type(e).__name__}")
         await asyncio.sleep(random.uniform(3, 8))
+    return notes
 
 
 async def do_step(client, bot, step, ref):
@@ -117,7 +132,7 @@ async def do_step(client, bot, step, ref):
     elif act == "join_channels":
         msg = await last_msg(client, bot)
         if msg:
-            await join_from_message(client, msg)
+            return await join_from_message(client, msg)
     elif act == "click_button":
         msg = await last_msg(client, bot)
         want = step["text"]
@@ -139,8 +154,10 @@ async def execute(row, bd, ref):
     try:
         if not await client.is_user_authorized():
             raise SessionDead()
+        notes = []
         for step in bd["steps"]:
-            await do_step(client, bd["bot"], step, ref)
+            notes += (await do_step(client, bd["bot"], step, ref)) or []
+        return notes
     finally:
         await client.disconnect()
 
@@ -165,7 +182,8 @@ async def run_order(key: str, count: int, notify):
     for i, row in enumerate(rows):
         status, detail = "done", ""
         try:
-            await execute(row, bd, ref)
+            notes = await execute(row, bd, ref)
+            detail = "; ".join(notes)[:300]
             ok += 1
         except SessionDead:
             status, detail = "failed", "سشن مرده"
