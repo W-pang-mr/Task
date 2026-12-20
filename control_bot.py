@@ -26,20 +26,27 @@ import db
 import worker
 
 OWNER_ID = int(os.environ["OWNER_ID"])
+IS_OWNER = F.from_user.id == OWNER_ID
 router = Router()
-router.message.filter(F.from_user.id == OWNER_ID)
-router.callback_query.filter(F.from_user.id == OWNER_ID)
 
 PENDING: dict[int, dict] = {}
 TASKS: set = set()
 
 # ---------- دکمه‌ها (style: primary آبی | success سبز | danger قرمز) ----------
-B_RUN = "▶️ اجرا"
+B_ORDER = "🛒 ثبت سفارش"
+B_ORDERS = "📦 سفارش‌ها"
 B_ADD_ACC = "➕ افزودن اکانت"
 B_ADD_BOT = "🤖 افزودن بات"
 B_ACCS = "📋 اکانت‌ها"
 B_BOTS = "📚 بات‌ها"
 B_LOG = "📜 گزارش"
+
+STATUS_FA = {
+    "pending": "⏳ منتظر تایید",
+    "running": "🚀 در حال اجرا",
+    "done": "✅ انجام شد",
+    "rejected": "❌ رد شد",
+}
 
 
 def rbtn(text, style=None):
@@ -55,15 +62,26 @@ def kb(rows):
     ])
 
 
-MENU = ReplyKeyboardMarkup(
+OWNER_MENU = ReplyKeyboardMarkup(
     keyboard=[
-        [rbtn(B_RUN, "success")],
+        [rbtn(B_ORDER, "success")],
         [rbtn(B_ADD_ACC, "primary"), rbtn(B_ADD_BOT, "primary")],
         [rbtn(B_ACCS, "primary"), rbtn(B_BOTS, "primary")],
-        [rbtn(B_LOG, "primary")],
+        [rbtn(B_LOG, "primary"), rbtn(B_ORDERS, "primary")],
     ],
     resize_keyboard=True,
 )
+USER_MENU = ReplyKeyboardMarkup(
+    keyboard=[[rbtn(B_ORDER, "success")], [rbtn(B_ORDERS, "primary")]],
+    resize_keyboard=True,
+)
+MENU = OWNER_MENU
+
+
+def menu_for(uid: int):
+    return OWNER_MENU if uid == OWNER_ID else USER_MENU
+
+
 CANCEL = kb([[("❌ لغو", "cancel", "danger")]])
 BACK = kb([[("🔙 منو", "menu")]])
 
@@ -77,6 +95,11 @@ class Add(StatesGroup):
 
 class AddBot(StatesGroup):
     script = State()
+
+
+class Order(StatesGroup):
+    ref = State()
+    count = State()
 
 
 async def try_delete(m: Message):
@@ -97,41 +120,68 @@ async def reset(state: FSMContext, uid: int):
     await drop_pending(uid)
 
 
-# ---------- منوی اصلی (این هندلرها باید اول باشن تا وسط فرایندها هم کار کنن) ----------
+async def all_bots():
+    rows = await db.pool.fetch("SELECT key, data FROM bot_defs ORDER BY key")
+    return [(r["key"], json.loads(r["data"])) for r in rows]
+
+
+# ---------- منو (این هندلرها باید اول باشن تا وسط فرایندها هم کار کنن) ----------
 @router.message(Command("start", "menu"))
 async def cmd_start(m: Message, state: FSMContext):
     await reset(state, m.from_user.id)
-    await m.answer("منوی اصلی:", reply_markup=MENU)
+    await m.answer("منوی اصلی:", reply_markup=menu_for(m.from_user.id))
 
 
 @router.callback_query(F.data.in_({"menu", "cancel"}))
 async def cb_menu(c: CallbackQuery, state: FSMContext):
     await reset(state, c.from_user.id)
-    await c.message.answer("منوی اصلی:", reply_markup=MENU)
+    await c.message.answer("منوی اصلی:", reply_markup=menu_for(c.from_user.id))
     await c.answer()
 
 
-@router.message(F.text == B_ADD_ACC)
+@router.message(F.text == B_ORDER)
+async def t_order(m: Message, state: FSMContext):
+    await reset(state, m.from_user.id)
+    bots = await all_bots()
+    if not bots:
+        return await m.answer("فعلاً باتی برای سفارش نیست.", reply_markup=BACK)
+    btns = [[(d["bot"], f"pick:{k}", "primary")] for k, d in bots] + [[("🔙 منو", "menu")]]
+    await m.answer("برای کدوم بات سفارش می‌دی؟", reply_markup=kb(btns))
+
+
+@router.message(F.text == B_ORDERS)
+async def t_orders(m: Message, state: FSMContext):
+    await reset(state, m.from_user.id)
+    if m.from_user.id == OWNER_ID:
+        rows = await db.pool.fetch("SELECT * FROM orders ORDER BY id DESC LIMIT 10")
+        lines = [f"#{r['id']} | {r['user_id']} | {r['bot_key']} | {r['count']} | {STATUS_FA[r['status']]}" for r in rows]
+    else:
+        rows = await db.pool.fetch("SELECT * FROM orders WHERE user_id=$1 ORDER BY id DESC LIMIT 5", m.from_user.id)
+        lines = [f"#{r['id']} | {r['bot_key']} | {r['count']} | {STATUS_FA[r['status']]}" for r in rows]
+    await m.answer("\n".join(lines) or "سفارشی نداری.", reply_markup=BACK)
+
+
+@router.message(IS_OWNER, F.text == B_ADD_ACC)
 async def t_add_acc(m: Message, state: FSMContext):
     await reset(state, m.from_user.id)
     await state.set_state(Add.phone)
     await m.answer("شماره رو با کد کشور بفرست، مثلا +98912xxxxxxx", reply_markup=CANCEL)
 
 
-@router.message(F.text == B_ACCS)
+@router.message(IS_OWNER, F.text == B_ACCS)
 async def t_accs(m: Message, state: FSMContext):
     await reset(state, m.from_user.id)
     await show_accounts(m)
 
 
-@router.message(F.text == B_ADD_BOT)
+@router.message(IS_OWNER, F.text == B_ADD_BOT)
 async def t_add_bot(m: Message, state: FSMContext):
     await reset(state, m.from_user.id)
     await state.set_state(AddBot.script)
     await m.answer("اسکریپت JSON که ازم گرفتی رو همین‌جا پیست کن.", reply_markup=CANCEL)
 
 
-@router.message(F.text == B_BOTS)
+@router.message(IS_OWNER, F.text == B_BOTS)
 async def t_bots(m: Message, state: FSMContext):
     await reset(state, m.from_user.id)
     bots = await all_bots()
@@ -141,17 +191,7 @@ async def t_bots(m: Message, state: FSMContext):
     await m.answer("بات‌های ثبت‌شده:\n" + "\n".join(d["bot"] for _, d in bots), reply_markup=kb(btns))
 
 
-@router.message(F.text == B_RUN)
-async def t_run(m: Message, state: FSMContext):
-    await reset(state, m.from_user.id)
-    bots = await all_bots()
-    if not bots:
-        return await m.answer("اول یه بات اضافه کن.", reply_markup=BACK)
-    btns = [[(d["bot"], f"pick:{k}", "primary")] for k, d in bots] + [[("🔙 منو", "menu")]]
-    await m.answer("کدوم بات؟", reply_markup=kb(btns))
-
-
-@router.message(F.text == B_LOG)
+@router.message(IS_OWNER, F.text == B_LOG)
 async def t_log(m: Message, state: FSMContext):
     await reset(state, m.from_user.id)
     rows = await db.pool.fetch(
@@ -164,8 +204,133 @@ async def t_log(m: Message, state: FSMContext):
     await m.answer(text, reply_markup=BACK)
 
 
-# ---------- افزودن اکانت ----------
-@router.message(Add.phone)
+# ---------- ثبت سفارش (همه کاربرها) ----------
+@router.callback_query(F.data.startswith("pick:"))
+async def cb_pick(c: CallbackQuery, state: FSMContext):
+    key = c.data.split(":")[1]
+    bd = await worker.get_bot(key)
+    await c.answer()
+    if not bd:
+        return await c.message.answer("این بات پیدا نشد.", reply_markup=BACK)
+    await reset(state, c.from_user.id)
+    await state.set_state(Order.ref)
+    await state.update_data(key=key)
+    await c.message.answer(
+        f"لینک رفرال خودت برای {bd['bot']} رو بفرست.\n(لینک کامل یا فقط بخش بعد از start=)",
+        reply_markup=CANCEL,
+    )
+
+
+@router.message(Order.ref)
+async def got_ref(m: Message, state: FSMContext):
+    key = (await state.get_data())["key"]
+    bd = await worker.get_bot(key)
+    ref = worker.parse_ref(m.text or "", bd["bot"]) if bd else None
+    if not ref:
+        return await m.answer("لینک معتبر نیست. لینک رفرال همین بات رو بفرست.", reply_markup=CANCEL)
+    free = await worker.free_count(key)
+    if free == 0:
+        await state.clear()
+        return await m.answer("فعلاً ظرفیت این بات پر شده. بعداً امتحان کن.", reply_markup=BACK)
+    opts = [i for i in (1, 2, 3, 5) if i <= free] or [free]
+    await state.update_data(ref=ref)
+    await state.set_state(Order.count)
+    await m.answer(
+        f"چندتا رفرال می‌خوای؟ (ظرفیت: {free})",
+        reply_markup=kb([[(str(i), f"cnt:{i}", "success") for i in opts], [("❌ لغو", "cancel", "danger")]]),
+    )
+
+
+def make_notify(bot, uid: int):
+    async def send(chat, text):
+        try:
+            await bot.send_message(chat, text)
+        except Exception:
+            pass
+
+    async def notify(public, admin=None):
+        if uid == OWNER_ID:
+            await send(OWNER_ID, admin or public)
+        else:
+            await send(uid, public)
+            await send(OWNER_ID, f"[کاربر {uid}] {admin or public}")
+
+    return notify
+
+
+async def process_order(bot, oid: int):
+    o = await db.pool.fetchrow("SELECT * FROM orders WHERE id=$1", oid)
+    await db.pool.execute("UPDATE orders SET status='running' WHERE id=$1", oid)
+    try:
+        await worker.run_order(o["bot_key"], o["ref"], o["count"], make_notify(bot, o["user_id"]))
+    finally:
+        await db.pool.execute("UPDATE orders SET status='done' WHERE id=$1", oid)
+
+
+def start_order(bot, oid: int):
+    t = asyncio.create_task(process_order(bot, oid))
+    TASKS.add(t)
+    t.add_done_callback(TASKS.discard)
+
+
+@router.callback_query(Order.count, F.data.startswith("cnt:"))
+async def cb_count(c: CallbackQuery, state: FSMContext):
+    n = int(c.data.split(":")[1])
+    d = await state.get_data()
+    await state.clear()
+    u = c.from_user
+    oid = await db.pool.fetchval(
+        "INSERT INTO orders(user_id, username, bot_key, ref, count) VALUES($1,$2,$3,$4,$5) RETURNING id",
+        u.id, u.username, d["key"], d["ref"], n,
+    )
+    await c.answer()
+    if u.id == OWNER_ID:
+        await c.message.answer(f"🚀 سفارش #{oid} شروع شد.", reply_markup=OWNER_MENU)
+        return start_order(c.bot, oid)
+    await c.message.answer(
+        f"✅ سفارش #{oid} ثبت شد. بعد از تایید شروع می‌شه و نتیجه همین‌جا میاد.", reply_markup=USER_MENU
+    )
+    await c.bot.send_message(
+        OWNER_ID,
+        f"🛒 سفارش جدید #{oid}\nکاربر: @{u.username or '-'} ({u.id})\n"
+        f"بات: {d['key']}\nرفرال: {d['ref']}\nتعداد: {n}",
+        reply_markup=kb([[("✅ تایید", f"appr:{oid}", "success"), ("❌ رد", f"rej:{oid}", "danger")]]),
+    )
+
+
+@router.callback_query(IS_OWNER, F.data.startswith("appr:"))
+async def cb_appr(c: CallbackQuery):
+    oid = int(c.data.split(":")[1])
+    r = await db.pool.execute("UPDATE orders SET status='running' WHERE id=$1 AND status='pending'", oid)
+    if r == "UPDATE 0":
+        return await c.answer("قبلاً رسیدگی شده", show_alert=True)
+    o = await db.pool.fetchrow("SELECT user_id FROM orders WHERE id=$1", oid)
+    await c.answer("تایید شد")
+    await c.message.answer(f"🚀 سفارش #{oid} شروع شد.")
+    if o["user_id"] != OWNER_ID:
+        try:
+            await c.bot.send_message(o["user_id"], f"🚀 سفارش #{oid} تایید شد و شروع شد.")
+        except Exception:
+            pass
+    start_order(c.bot, oid)
+
+
+@router.callback_query(IS_OWNER, F.data.startswith("rej:"))
+async def cb_rej(c: CallbackQuery):
+    oid = int(c.data.split(":")[1])
+    r = await db.pool.execute("UPDATE orders SET status='rejected' WHERE id=$1 AND status='pending'", oid)
+    if r == "UPDATE 0":
+        return await c.answer("قبلاً رسیدگی شده", show_alert=True)
+    o = await db.pool.fetchrow("SELECT user_id FROM orders WHERE id=$1", oid)
+    await c.answer("رد شد")
+    try:
+        await c.bot.send_message(o["user_id"], f"❌ سفارش #{oid} رد شد.")
+    except Exception:
+        pass
+
+
+# ---------- افزودن اکانت (فقط ادمین) ----------
+@router.message(IS_OWNER, Add.phone)
 async def got_phone(m: Message, state: FSMContext):
     await state.update_data(phone=m.text.strip().replace(" ", ""))
     await state.set_state(Add.proxy)
@@ -195,20 +360,20 @@ async def send_code(target: Message, uid: int, state: FSMContext, proxy):
     )
 
 
-@router.callback_query(Add.proxy, F.data == "noproxy")
+@router.callback_query(IS_OWNER, Add.proxy, F.data == "noproxy")
 async def cb_noproxy(c: CallbackQuery, state: FSMContext):
     await c.answer()
     await send_code(c.message, c.from_user.id, state, None)
 
 
-@router.message(Add.proxy)
+@router.message(IS_OWNER, Add.proxy)
 async def got_proxy(m: Message, state: FSMContext):
     proxy = m.text.strip()
     await try_delete(m)
     await send_code(m, m.from_user.id, state, proxy)
 
 
-@router.message(Add.code)
+@router.message(IS_OWNER, Add.code)
 async def got_code(m: Message, state: FSMContext):
     p = PENDING.get(m.from_user.id)
     if not p:
@@ -234,7 +399,7 @@ async def got_code(m: Message, state: FSMContext):
     await finish(m, state)
 
 
-@router.message(Add.password)
+@router.message(IS_OWNER, Add.password)
 async def got_password(m: Message, state: FSMContext):
     p = PENDING.get(m.from_user.id)
     if not p:
@@ -264,10 +429,10 @@ async def finish(m: Message, state: FSMContext):
         p["phone"], db.enc(sess), p["proxy"],
     )
     await state.clear()
-    await m.answer(f"✅ اضافه شد: {me.first_name} ({p['phone']})", reply_markup=MENU)
+    await m.answer(f"✅ اضافه شد: {me.first_name} ({p['phone']})", reply_markup=OWNER_MENU)
 
 
-# ---------- اکانت‌ها ----------
+# ---------- اکانت‌ها و بات‌ها (فقط ادمین) ----------
 async def show_accounts(target: Message):
     rows = await db.pool.fetch("SELECT id, phone, status FROM accounts ORDER BY id")
     if not rows:
@@ -277,15 +442,14 @@ async def show_accounts(target: Message):
     await target.answer(text, reply_markup=kb(btns))
 
 
-@router.callback_query(F.data.startswith("delacc:"))
+@router.callback_query(IS_OWNER, F.data.startswith("delacc:"))
 async def cb_delacc(c: CallbackQuery):
     await db.pool.execute("DELETE FROM accounts WHERE id=$1", int(c.data.split(":")[1]))
     await c.answer("حذف شد")
     await show_accounts(c.message)
 
 
-# ---------- بات‌ها ----------
-@router.message(AddBot.script)
+@router.message(IS_OWNER, AddBot.script)
 async def got_script(m: Message, state: FSMContext):
     txt = re.sub(r"^```(?:json)?|```$", "", m.text.strip(), flags=re.M).strip()
     try:
@@ -300,45 +464,11 @@ async def got_script(m: Message, state: FSMContext):
         worker.bot_key(d), json.dumps(d, ensure_ascii=False),
     )
     await state.clear()
-    await m.answer(f"✅ بات اضافه شد: {d['bot']}", reply_markup=MENU)
+    await m.answer(f"✅ بات اضافه شد: {d['bot']}", reply_markup=OWNER_MENU)
 
 
-async def all_bots():
-    rows = await db.pool.fetch("SELECT key, data FROM bot_defs ORDER BY key")
-    return [(r["key"], json.loads(r["data"])) for r in rows]
-
-
-@router.callback_query(F.data.startswith("delbot:"))
+@router.callback_query(IS_OWNER, F.data.startswith("delbot:"))
 async def cb_delbot(c: CallbackQuery):
     await db.pool.execute("DELETE FROM bot_defs WHERE key=$1", c.data.split(":")[1])
     await c.answer("حذف شد")
     await c.message.answer("بات حذف شد.", reply_markup=BACK)
-
-
-# ---------- اجرا ----------
-@router.callback_query(F.data.startswith("pick:"))
-async def cb_pick(c: CallbackQuery):
-    key = c.data.split(":")[1]
-    n = await db.pool.fetchval("SELECT count(*) FROM accounts WHERE status='active'")
-    await c.message.answer(
-        f"چندتا اکانت؟ (اکانت فعال: {n})",
-        reply_markup=kb([
-            [(str(i), f"go:{key}:{i}", "success") for i in (1, 2, 3, 5)] + [("همه", f"go:{key}:9999", "success")],
-            [("🔙 منو", "menu")],
-        ]),
-    )
-    await c.answer()
-
-
-@router.callback_query(F.data.startswith("go:"))
-async def cb_go(c: CallbackQuery):
-    _, key, n = c.data.split(":")
-
-    async def notify(t: str):
-        await c.message.answer(t)
-
-    t = asyncio.create_task(worker.run_order(key, int(n), notify))
-    TASKS.add(t)
-    t.add_done_callback(TASKS.discard)
-    await c.message.answer("🚀 سفارش شروع شد. نتیجه هر اکانت همین‌جا میاد.")
-    await c.answer()
