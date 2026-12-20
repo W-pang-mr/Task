@@ -7,7 +7,14 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 from telethon.errors import (
     PasswordHashInvalidError,
     PhoneCodeExpiredError,
@@ -26,19 +33,38 @@ router.callback_query.filter(F.from_user.id == OWNER_ID)
 PENDING: dict[int, dict] = {}
 TASKS: set = set()
 
+# ---------- دکمه‌ها (style: primary آبی | success سبز | danger قرمز) ----------
+B_RUN = "▶️ اجرا"
+B_ADD_ACC = "➕ افزودن اکانت"
+B_ADD_BOT = "🤖 افزودن بات"
+B_ACCS = "📋 اکانت‌ها"
+B_BOTS = "📚 بات‌ها"
+B_LOG = "📜 گزارش"
+
+
+def rbtn(text, style=None):
+    return KeyboardButton(text=text, **({"style": style} if style else {}))
+
 
 def kb(rows):
-    return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d) for t, d in r] for r in rows]
-    )
+    """هر دکمه: (متن, callback) یا (متن, callback, style)"""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=b[0], callback_data=b[1], **({"style": b[2]} if len(b) > 2 else {}))
+         for b in r]
+        for r in rows
+    ])
 
 
-MENU = kb([
-    [("➕ افزودن اکانت", "add_acc"), ("📋 اکانت‌ها", "accs")],
-    [("🤖 افزودن بات", "add_bot"), ("📚 بات‌ها", "bots")],
-    [("▶️ اجرا", "run"), ("📜 گزارش", "log")],
-])
-CANCEL = kb([[("❌ لغو", "cancel")]])
+MENU = ReplyKeyboardMarkup(
+    keyboard=[
+        [rbtn(B_RUN, "success")],
+        [rbtn(B_ADD_ACC, "primary"), rbtn(B_ADD_BOT, "primary")],
+        [rbtn(B_ACCS, "primary"), rbtn(B_BOTS, "primary")],
+        [rbtn(B_LOG, "primary")],
+    ],
+    resize_keyboard=True,
+)
+CANCEL = kb([[("❌ لغو", "cancel", "danger")]])
 BACK = kb([[("🔙 منو", "menu")]])
 
 
@@ -66,38 +92,86 @@ async def drop_pending(uid: int):
         await p["client"].disconnect()
 
 
-# ---------- منو ----------
+async def reset(state: FSMContext, uid: int):
+    await state.clear()
+    await drop_pending(uid)
+
+
+# ---------- منوی اصلی (این هندلرها باید اول باشن تا وسط فرایندها هم کار کنن) ----------
 @router.message(Command("start", "menu"))
 async def cmd_start(m: Message, state: FSMContext):
-    await state.clear()
-    await drop_pending(m.from_user.id)
+    await reset(state, m.from_user.id)
     await m.answer("منوی اصلی:", reply_markup=MENU)
 
 
 @router.callback_query(F.data.in_({"menu", "cancel"}))
 async def cb_menu(c: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await drop_pending(c.from_user.id)
+    await reset(state, c.from_user.id)
     await c.message.answer("منوی اصلی:", reply_markup=MENU)
     await c.answer()
 
 
-# ---------- افزودن اکانت ----------
-@router.callback_query(F.data == "add_acc")
-async def cb_add_acc(c: CallbackQuery, state: FSMContext):
-    await drop_pending(c.from_user.id)
+@router.message(F.text == B_ADD_ACC)
+async def t_add_acc(m: Message, state: FSMContext):
+    await reset(state, m.from_user.id)
     await state.set_state(Add.phone)
-    await c.message.answer("شماره رو با کد کشور بفرست، مثلا +98912xxxxxxx", reply_markup=CANCEL)
-    await c.answer()
+    await m.answer("شماره رو با کد کشور بفرست، مثلا +98912xxxxxxx", reply_markup=CANCEL)
 
 
+@router.message(F.text == B_ACCS)
+async def t_accs(m: Message, state: FSMContext):
+    await reset(state, m.from_user.id)
+    await show_accounts(m)
+
+
+@router.message(F.text == B_ADD_BOT)
+async def t_add_bot(m: Message, state: FSMContext):
+    await reset(state, m.from_user.id)
+    await state.set_state(AddBot.script)
+    await m.answer("اسکریپت JSON که ازم گرفتی رو همین‌جا پیست کن.", reply_markup=CANCEL)
+
+
+@router.message(F.text == B_BOTS)
+async def t_bots(m: Message, state: FSMContext):
+    await reset(state, m.from_user.id)
+    bots = await all_bots()
+    if not bots:
+        return await m.answer("باتی نیست.", reply_markup=BACK)
+    btns = [[(f"🗑 حذف {d['bot']}", f"delbot:{k}", "danger")] for k, d in bots] + [[("🔙 منو", "menu")]]
+    await m.answer("بات‌های ثبت‌شده:\n" + "\n".join(d["bot"] for _, d in bots), reply_markup=kb(btns))
+
+
+@router.message(F.text == B_RUN)
+async def t_run(m: Message, state: FSMContext):
+    await reset(state, m.from_user.id)
+    bots = await all_bots()
+    if not bots:
+        return await m.answer("اول یه بات اضافه کن.", reply_markup=BACK)
+    btns = [[(d["bot"], f"pick:{k}", "primary")] for k, d in bots] + [[("🔙 منو", "menu")]]
+    await m.answer("کدوم بات؟", reply_markup=kb(btns))
+
+
+@router.message(F.text == B_LOG)
+async def t_log(m: Message, state: FSMContext):
+    await reset(state, m.from_user.id)
+    rows = await db.pool.fetch(
+        """SELECT a.phone, t.bot_key, t.status, t.detail FROM tasks t
+           JOIN accounts a ON a.id=t.account_id ORDER BY t.id DESC LIMIT 15"""
+    )
+    text = "\n".join(
+        f"{'✅' if r['status'] == 'done' else '❌'} {r['phone']} | {r['bot_key']} {r['detail']}" for r in rows
+    ) or "خالیه."
+    await m.answer(text, reply_markup=BACK)
+
+
+# ---------- افزودن اکانت ----------
 @router.message(Add.phone)
 async def got_phone(m: Message, state: FSMContext):
     await state.update_data(phone=m.text.strip().replace(" ", ""))
     await state.set_state(Add.proxy)
     await m.answer(
         "پروکسی این اکانت رو بفرست، مثلا:\nsocks5://user:pass@host:port\nیا دکمه زیر رو بزن.",
-        reply_markup=kb([[("🚫 بدون پروکسی", "noproxy")], [("❌ لغو", "cancel")]]),
+        reply_markup=kb([[("🚫 بدون پروکسی", "noproxy", "primary")], [("❌ لغو", "cancel", "danger")]]),
     )
 
 
@@ -199,14 +273,8 @@ async def show_accounts(target: Message):
     if not rows:
         return await target.answer("اکانتی نیست.", reply_markup=BACK)
     text = "\n".join(f"{'✅' if r['status'] == 'active' else '☠️'} {r['phone']}" for r in rows)
-    btns = [[(f"🗑 حذف {r['phone']}", f"delacc:{r['id']}")] for r in rows] + [[("🔙 منو", "menu")]]
+    btns = [[(f"🗑 حذف {r['phone']}", f"delacc:{r['id']}", "danger")] for r in rows] + [[("🔙 منو", "menu")]]
     await target.answer(text, reply_markup=kb(btns))
-
-
-@router.callback_query(F.data == "accs")
-async def cb_accs(c: CallbackQuery):
-    await show_accounts(c.message)
-    await c.answer()
 
 
 @router.callback_query(F.data.startswith("delacc:"))
@@ -217,13 +285,6 @@ async def cb_delacc(c: CallbackQuery):
 
 
 # ---------- بات‌ها ----------
-@router.callback_query(F.data == "add_bot")
-async def cb_add_bot(c: CallbackQuery, state: FSMContext):
-    await state.set_state(AddBot.script)
-    await c.message.answer("اسکریپت JSON که ازم گرفتی رو همین‌جا پیست کن.", reply_markup=CANCEL)
-    await c.answer()
-
-
 @router.message(AddBot.script)
 async def got_script(m: Message, state: FSMContext):
     txt = re.sub(r"^```(?:json)?|```$", "", m.text.strip(), flags=re.M).strip()
@@ -247,17 +308,6 @@ async def all_bots():
     return [(r["key"], json.loads(r["data"])) for r in rows]
 
 
-@router.callback_query(F.data == "bots")
-async def cb_bots(c: CallbackQuery):
-    bots = await all_bots()
-    if not bots:
-        await c.message.answer("باتی نیست.", reply_markup=BACK)
-    else:
-        btns = [[(f"🗑 حذف {d['bot']}", f"delbot:{k}")] for k, d in bots] + [[("🔙 منو", "menu")]]
-        await c.message.answer("بات‌های ثبت‌شده:\n" + "\n".join(d["bot"] for _, d in bots), reply_markup=kb(btns))
-    await c.answer()
-
-
 @router.callback_query(F.data.startswith("delbot:"))
 async def cb_delbot(c: CallbackQuery):
     await db.pool.execute("DELETE FROM bot_defs WHERE key=$1", c.data.split(":")[1])
@@ -266,17 +316,6 @@ async def cb_delbot(c: CallbackQuery):
 
 
 # ---------- اجرا ----------
-@router.callback_query(F.data == "run")
-async def cb_run(c: CallbackQuery):
-    bots = await all_bots()
-    if not bots:
-        await c.message.answer("اول یه بات اضافه کن.", reply_markup=BACK)
-    else:
-        btns = [[(d["bot"], f"pick:{k}")] for k, d in bots] + [[("🔙 منو", "menu")]]
-        await c.message.answer("کدوم بات؟", reply_markup=kb(btns))
-    await c.answer()
-
-
 @router.callback_query(F.data.startswith("pick:"))
 async def cb_pick(c: CallbackQuery):
     key = c.data.split(":")[1]
@@ -284,7 +323,7 @@ async def cb_pick(c: CallbackQuery):
     await c.message.answer(
         f"چندتا اکانت؟ (اکانت فعال: {n})",
         reply_markup=kb([
-            [(str(i), f"go:{key}:{i}") for i in (1, 2, 3, 5)] + [("همه", f"go:{key}:9999")],
+            [(str(i), f"go:{key}:{i}", "success") for i in (1, 2, 3, 5)] + [("همه", f"go:{key}:9999", "success")],
             [("🔙 منو", "menu")],
         ]),
     )
@@ -302,18 +341,4 @@ async def cb_go(c: CallbackQuery):
     TASKS.add(t)
     t.add_done_callback(TASKS.discard)
     await c.message.answer("🚀 سفارش شروع شد. نتیجه هر اکانت همین‌جا میاد.")
-    await c.answer()
-
-
-# ---------- گزارش ----------
-@router.callback_query(F.data == "log")
-async def cb_log(c: CallbackQuery):
-    rows = await db.pool.fetch(
-        """SELECT a.phone, t.bot_key, t.status, t.detail FROM tasks t
-           JOIN accounts a ON a.id=t.account_id ORDER BY t.id DESC LIMIT 15"""
-    )
-    text = "\n".join(
-        f"{'✅' if r['status'] == 'done' else '❌'} {r['phone']} | {r['bot_key']} {r['detail']}" for r in rows
-    ) or "خالیه."
-    await c.message.answer(text, reply_markup=BACK)
     await c.answer()
