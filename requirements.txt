@@ -1,0 +1,6 @@
+telethon>=1.36
+python-socks[asyncio]>=2.4
+aiogram>=3.4
+asyncpg>=0.30
+cryptography>=42
+python-dotenv>=1.0
