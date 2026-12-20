@@ -186,12 +186,12 @@ async def run_order(key: str, ref: str, count: int, notify):
     """notify(متن_عمومی, متن_ادمین=None)"""
     bd = await get_bot(key)
     if not bd or validate(bd):
-        return await notify("این بات پیدا نشد یا فعلاً فعال نیست.")
+        return await notify("😕 این بات پیدا نشد یا فعلاً غیرفعاله.")
     rows = await db.pool.fetch(
         "SELECT * " + FREE_SQL + " ORDER BY a.id LIMIT $2", key, count
     )
     if not rows:
-        return await notify("ظرفیت خالیه، اکانت آزادی برای این بات نیست.")
+        return await notify("😅 ظرفیت خالیه! اکانت آزادی برای این بات نیست.")
 
     ok = 0
     for i, row in enumerate(rows):
@@ -215,7 +215,10 @@ async def run_order(key: str, ref: str, count: int, notify):
             row["id"], key, ref, status, detail,
         )
         icon = "✅" if status == "done" else "❌"
-        await notify(f"{icon} اکانت {i + 1}/{len(rows)}", f"{icon} {row['phone']} {detail}")
+        await notify(
+            f"{icon} اکانت {i + 1} از {len(rows)} " + ("انجام شد 🎯" if status == "done" else "ناموفق بود 😕"),
+            f"{icon} {row['phone']} {detail}",
+        )
         if i < len(rows) - 1:
             await asyncio.sleep(random.uniform(60, 180))
-    await notify(f"تموم شد: {ok}/{len(rows)} موفق")
+    await notify(f"🏁 تموم شد! {ok} از {len(rows)} موفق " + ("🎉🔥" if ok == len(rows) else "💪"))
