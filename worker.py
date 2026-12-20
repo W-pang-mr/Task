@@ -31,7 +31,7 @@ def validate(d) -> str | None:
     """None یعنی معتبره؛ وگرنه متن خطا برمی‌گردونه."""
     if not isinstance(d, dict):
         return "اسکریپت باید یه آبجکت JSON باشه."
-    for k in ("bot", "ref", "steps"):
+    for k in ("bot", "steps"):
         if not d.get(k):
             return f"فیلد «{k}» نیست."
     proof = str(d.get("multi_account_proof", "")).strip()
@@ -61,6 +61,25 @@ def extract_ref(ref: str) -> str:
 async def get_bot(key: str):
     row = await db.pool.fetchrow("SELECT data FROM bot_defs WHERE key=$1", key)
     return json.loads(row["data"]) if row else None
+
+
+def parse_ref(text: str, bot: str) -> str | None:
+    """لینک کامل یا فقط پارامتر start رو می‌گیره؛ نامعتبر = None."""
+    text = text.strip()
+    if "start=" in text:
+        if bot.lstrip("@").lower() not in text.lower():
+            return None
+        text = text.split("start=")[-1].split("&")[0]
+    return text if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text) else None
+
+
+FREE_SQL = """FROM accounts a WHERE a.status='active' AND NOT EXISTS (
+    SELECT 1 FROM tasks t WHERE t.account_id=a.id AND t.bot_key=$1 AND t.status='done')"""
+
+
+async def free_count(key: str) -> int:
+    """اکانت‌هایی که هنوز برای این بات استفاده نشدن."""
+    return await db.pool.fetchval("SELECT count(*) " + FREE_SQL, key)
 
 
 # ---------- کلاینت و مرحله‌ها ----------
@@ -163,20 +182,16 @@ async def execute(row, bd, ref):
 
 
 # ---------- اجرای سفارش ----------
-async def run_order(key: str, count: int, notify):
+async def run_order(key: str, ref: str, count: int, notify):
+    """notify(متن_عمومی, متن_ادمین=None)"""
     bd = await get_bot(key)
     if not bd or validate(bd):
-        return await notify("این بات پیدا نشد یا اسکریپتش نامعتبره.")
-    ref = extract_ref(bd["ref"])
+        return await notify("این بات پیدا نشد یا فعلاً فعال نیست.")
     rows = await db.pool.fetch(
-        """SELECT * FROM accounts a WHERE a.status='active' AND NOT EXISTS (
-             SELECT 1 FROM tasks t WHERE t.account_id=a.id AND t.bot_key=$1
-             AND t.ref=$2 AND t.status='done')
-           ORDER BY a.id LIMIT $3""",
-        key, ref, count,
+        "SELECT * " + FREE_SQL + " ORDER BY a.id LIMIT $2", key, count
     )
     if not rows:
-        return await notify("اکانت آزادی برای این بات نیست (همه قبلاً انجام دادن یا اکانتی نداری).")
+        return await notify("ظرفیت خالیه، اکانت آزادی برای این بات نیست.")
 
     ok = 0
     for i, row in enumerate(rows):
@@ -199,7 +214,8 @@ async def run_order(key: str, count: int, notify):
                DO UPDATE SET status=$4, detail=$5, created_at=now()""",
             row["id"], key, ref, status, detail,
         )
-        await notify(f"{'✅' if status == 'done' else '❌'} {row['phone']} {detail}")
+        icon = "✅" if status == "done" else "❌"
+        await notify(f"{icon} اکانت {i + 1}/{len(rows)}", f"{icon} {row['phone']} {detail}")
         if i < len(rows) - 1:
             await asyncio.sleep(random.uniform(60, 180))
     await notify(f"تموم شد: {ok}/{len(rows)} موفق")
