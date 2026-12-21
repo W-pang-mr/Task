@@ -56,6 +56,8 @@ B_ADD_BOT = "🤖 بات جدید"
 B_ACCS = "👥 اکانت‌ها"
 B_BOTS = "🧩 بات‌ها"
 B_LOG = "📊 گزارش"
+B_WIZ = "🧭 کشف بات"
+MENU_TEXTS = {B_ORDER, B_ORDERS, B_ADD_ACC, B_ADD_BOT, B_ACCS, B_BOTS, B_LOG, B_WIZ}
 
 STATUS_FA = {
     "draft": "📝 ناتمام",
@@ -85,6 +87,7 @@ OWNER_MENU = ReplyKeyboardMarkup(
         [rbtn(B_ADD_ACC, "primary"), rbtn(B_ADD_BOT, "primary")],
         [rbtn(B_ACCS, "primary"), rbtn(B_BOTS, "primary")],
         [rbtn(B_LOG, "primary"), rbtn(B_ORDERS, "primary")],
+        [rbtn(B_WIZ, "success")],
     ],
     resize_keyboard=True,
 )
