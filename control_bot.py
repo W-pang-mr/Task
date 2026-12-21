@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+from datetime import datetime, timezone
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -192,6 +193,8 @@ async def t_order(m: Message, state: FSMContext):
         return await m.answer("😴💤 فعلاً هیچ باتی نیست، ربات‌ها رفتن مرخصی! بعداً سر بزن 🏖", reply_markup=BACK)
     btns = []
     for k, d in bots:
+        if d.get("no_ref") and m.from_user.id != OWNER_ID:
+            continue
         free = await worker.free_count(k)
         btns.append([(f"🤖 {d['bot']}  ⚡️{free}", f"pick:{k}", "primary")])
     btns.append([("🔙 منو", "menu")])
@@ -288,14 +291,39 @@ async def cb_pick(c: CallbackQuery, state: FSMContext):
     key = c.data.split(":")[1]
     bd = await worker.get_bot(key)
     await c.answer()
-    if not bd:
+    if not bd or (bd.get("no_ref") and c.from_user.id != OWNER_ID):
         return await c.message.answer("😕 این بات گم شده یا رفته مرخصی!", reply_markup=BACK)
     await reset(state, c.from_user.id)
+    if bd.get("no_ref"):  # بات بدون رفرال: مستقیم می‌ره سراغ تعداد
+        ref = "daily-" + datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return await offer_counts(c.message, c.from_user, key, ref)
     await state.set_state(Order.ref)
     await state.update_data(key=key)
     await c.message.answer(
         f"🔗 لینک رفرالتو بنداز بیاد 😎 برای {bd['bot']} 👇\n(لینک کامل یا فقط بخش بعد از start=)",
         reply_markup=CANCEL,
+    )
+
+
+async def offer_counts(target: Message, user, key: str, ref: str):
+    free = await worker.free_count(key)
+    if free == 0:
+        if user.id == OWNER_ID:
+            return await target.answer(
+                "😅 ظرفیت پر شد رئیس! همه‌ی اکانتا قبلاً این بات رو دیدن 🙈\n"
+                "➕ اکانت تازه بیار یا ♻️ ریست بزن (فقط برای تست 🧪)",
+                reply_markup=BACK,
+            )
+        return await target.answer("😅 وای! ظرفیت این بات پر پره، جا نیست! 🚌💨\nبعداً بیا، شاید جا شد 🙏", reply_markup=BACK)
+    # سفارش به‌صورت پیش‌نویس تو دیتابیس ذخیره می‌شه، پس با ریستارت سرور هم دکمه‌ها کار می‌کنن
+    oid = await db.pool.fetchval(
+        "INSERT INTO orders(user_id, username, bot_key, ref, count, status) VALUES($1,$2,$3,$4,0,'draft') RETURNING id",
+        user.id, user.username, key, ref,
+    )
+    opts = sorted({i for i in (1, 2, 3, 5) if i <= free} | {free})
+    await target.answer(
+        f"🔢 چندتا رفرال بریزیم؟ 💸\n⚡️ جای خالی: {free}",
+        reply_markup=kb([[(str(i), f"cnt:{oid}:{i}", "success") for i in opts], [("❌ لغو", "cancel", "danger")]]),
     )
 
 
@@ -306,26 +334,8 @@ async def got_ref(m: Message, state: FSMContext):
     ref = worker.parse_ref(m.text or "", bd["bot"]) if bd else None
     if not ref:
         return await m.answer("🤨 این چیه دادی؟! لینک رفرال همین بات رو بده 🔗🙏", reply_markup=CANCEL)
-    free = await worker.free_count(key)
     await state.clear()
-    if free == 0:
-        if m.from_user.id == OWNER_ID:
-            return await m.answer(
-                "😅 ظرفیت پر شد رئیس! همه‌ی اکانتا قبلاً این بات رو دیدن 🙈\n"
-                "➕ اکانت تازه بیار یا ♻️ ریست بزن (فقط برای تست 🧪)",
-                reply_markup=BACK,
-            )
-        return await m.answer("😅 وای! ظرفیت این بات پر پره، جا نیست! 🚌💨\nبعداً بیا، شاید جا شد 🙏", reply_markup=BACK)
-    # سفارش به‌صورت پیش‌نویس تو دیتابیس ذخیره می‌شه، پس با ریستارت سرور هم دکمه‌ها کار می‌کنن
-    oid = await db.pool.fetchval(
-        "INSERT INTO orders(user_id, username, bot_key, ref, count, status) VALUES($1,$2,$3,$4,0,'draft') RETURNING id",
-        m.from_user.id, m.from_user.username, key, ref,
-    )
-    opts = [i for i in (1, 2, 3, 5) if i <= free] or [free]
-    await m.answer(
-        f"🔢 چندتا رفرال بریزیم؟ 💸\n⚡️ جای خالی: {free}",
-        reply_markup=kb([[(str(i), f"cnt:{oid}:{i}", "success") for i in opts], [("❌ لغو", "cancel", "danger")]]),
-    )
+    await offer_counts(m, m.from_user, key, ref)
 
 
 def make_notify(bot, uid: int):
@@ -336,11 +346,15 @@ def make_notify(bot, uid: int):
             pass
 
     async def notify(public, admin=None):
+        text = admin or public
+        if not text:
+            return
         if uid == OWNER_ID:
-            await send(OWNER_ID, admin or public)
+            await send(OWNER_ID, text)
         else:
-            await send(uid, public)
-            await send(OWNER_ID, f"👤 [{uid}] {admin or public}")
+            if public:
+                await send(uid, public)
+            await send(OWNER_ID, f"👤 [{uid}] {text}")
 
     return notify
 
