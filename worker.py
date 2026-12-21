@@ -327,7 +327,7 @@ async def discover_api(url: str, px, find=None, quiet: bool = False) -> list[str
                 return r.status, await r.text(errors="ignore")
 
         st, html = await get(base)
-        notes = [f"🔎 {urlparse(base).netloc} ({st}, {len(html)}B)"]
+        notes = [f"بررسی صفحه {urlparse(base).netloc} (کد {st})"]
         queue = list(dict.fromkeys(re.findall(r'(?:src|href)=["\']([^"\']+\.js[^"\']*)["\']', html)))
         done = set()
         while queue and len(done) < 40:
@@ -346,30 +346,81 @@ async def discover_api(url: str, px, find=None, quiet: bool = False) -> list[str
             for m in re.findall(r'["\'`](/[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-{}$.]+){0,5})["\'`]', js):
                 if not MEDIA.search(m) and len(m) > 4:
                     found[m] = None
-            for ref in re.findall(r'static/chunks/[\w\-./%]+\.js', js):  # چانک‌های Next.js
+            for ref in re.findall(r'static/chunks/[\w\-./%]+\.js', js):
                 queue.append("/_next/" + ref)
     if not quiet:
-        notes.append(f"📦 {len(bundles)} فایل JS خونده شد")
+        notes.append(f"{len(bundles)} فایل JS بررسی شد")
         hits = [i for i in found if any(k in i.lower() for k in KEYS)]
-        notes.append("🔗 " + " | ".join(hits)[:2200])
+        notes.append("مسیرها: " + " | ".join(hits)[:2200])
     for kw in find or []:
         n = 0
         for js in bundles.values():
             i = js.find(kw)
             while i != -1 and n < 4:
-                notes.append(f"🧩 {kw}: " + " ".join(js[max(0, i - 90): i + 150].split()))
+                notes.append(f"کلمه {kw}: " + " ".join(js[max(0, i - 90): i + 150].split()))
                 n += 1
                 i = js.find(kw, i + 250)
             if n >= 4:
                 break
         if n == 0:
-            notes.append(f"🧩 {kw}: پیدا نشد")
+            notes.append(f"کلمه {kw}: پیدا نشد")
     return notes
 
 
+def _extract_balance_fa(data: dict) -> str | None:
+    """تلاش برای پیدا کردن موجودی از جواب JSON به زبان ساده."""
+    if not isinstance(data, dict):
+        return None
+    for src in (data, data.get("user"), data.get("state"), data.get("profile")):
+        if not isinstance(src, dict):
+            continue
+        for key in ("balance", "gram", "grams", "coins", "amount", "total"):
+            if key in src and src[key] is not None:
+                return f"{src[key]}"
+    return None
+
+
+def _format_http_fa(method: str, path: str, status: int, text: str, limit: int) -> str:
+    action_fa = "کلایم" if ("collect" in path or "claim" in path) else "بررسی وضعیت/موجودی"
+    parsed = None
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+
+    if status == 404:
+        return f"آدرس {action_fa} پیدا نشد (404)"
+    if status in (401, 403):
+        return f"احراز هویت {action_fa} رد شد ({status})"
+    if status >= 500:
+        return f"سرور {action_fa} خطا داد ({status})"
+
+    if isinstance(parsed, dict):
+        if parsed.get("ok") is False:
+            err = parsed.get("error") or parsed.get("message") or "ناموفق"
+            return f"{action_fa} انجام نشد: {err}"
+        got = parsed.get("got")
+        bal = _extract_balance_fa(parsed)
+        parts = []
+        if isinstance(got, dict) and "amount" in got:
+            parts.append(f"برداشت: {got['amount']}")
+        elif parsed.get("ok") is True:
+            parts.append(f"{action_fa} موفق")
+        if bal is not None:
+            parts.append(f"موجودی: {bal}")
+        if parts:
+            return " | ".join(parts)
+
+    line = f"{action_fa} ({status})"
+    if limit and text:
+        clean = " ".join(text[:limit].split())
+        if "<html" not in clean.lower():
+            line += f": {clean}"
+    return line
+
+
 async def webapp_http(url: str, proxy, step, ref) -> list[str]:
-    """بدون مرورگر: initData رو از لینک مینی‌اپ درمیاره و درخواست‌های API رو می‌فرسته.
-    discover + requests می‌تونن توی یه مرحله با هم بیان."""
+    """بدون مرورگر: initData رو از لینک مینی‌اپ درمیاره و درخواست‌های API رو می‌فرسته."""
     import aiohttp
     from urllib.parse import parse_qs
 
@@ -384,9 +435,10 @@ async def webapp_http(url: str, proxy, step, ref) -> list[str]:
 
     init = (parse_qs(urlparse(url).fragment).get("tgWebAppData") or [""])[0]
     if not init:
-        raise RuntimeError("initData توی لینک مینی‌اپ پیدا نشد")
+        raise RuntimeError("اطلاعات ورود مینی‌اپ پیدا نشد")
     init_b64 = base64.b64encode(init.encode("utf-8")).decode("ascii")
     repl = {"init_data": init, "init_data_b64": init_b64, "ref": ref}
+
     async with aiohttp.ClientSession(headers={"User-Agent": MOBILE_UA}) as s:
         for r in step["requests"]:
             r = _sub(r, repl)
@@ -400,18 +452,19 @@ async def webapp_http(url: str, proxy, step, ref) -> list[str]:
                 text = await resp.text()
                 show = r.get("show")
                 limit = 300 if show is True else int(show or 0)
-                line = f"{method} {path} → {resp.status}"
-                if limit:
-                    line += ": " + " ".join(text[:limit].split())
+                line = _format_http_fa(method, path, resp.status, text, limit)
                 if resp.status >= 400 and not r.get("allow_error"):
-                    raise RuntimeError(line if limit else f"{line}: " + " ".join(text[:200].split()))
+                    raise RuntimeError(line)
                 notes.append(line)
                 if resp.status < 400:
-                    for name, dotted in (r.get("save") or {}).items():  # ذخیره‌ی مقدار از جواب، مثلا توکن
-                        v = json.loads(text)
-                        for part in dotted.split("."):
-                            v = v[int(part)] if isinstance(v, list) else v[part]
-                        repl[name] = str(v)
+                    for name, dotted in (r.get("save") or {}).items():
+                        try:
+                            v = json.loads(text)
+                            for part in dotted.split("."):
+                                v = v[int(part)] if isinstance(v, list) else v[part]
+                            repl[name] = str(v)
+                        except Exception:
+                            pass
             await asyncio.sleep(random.uniform(1, 3))
     return notes
 
