@@ -81,13 +81,19 @@ def parse_ref(text: str, bot: str) -> str | None:
     return text if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text) else None
 
 
-FREE_SQL = """FROM accounts a WHERE a.status='active' AND NOT EXISTS (
-    SELECT 1 FROM tasks t WHERE t.account_id=a.id AND t.bot_key=$1 AND t.status IN ('done','running'))"""
+def free_sql(daily: bool = False) -> str:
+    """اکانت‌های آزاد. حالت daily: هر اکانت هر ۲۴ ساعت دوباره آزاد می‌شه."""
+    win = "AND t.created_at > now() - interval '24 hours'" if daily else ""
+    return (
+        "FROM accounts a WHERE a.status='active' AND NOT EXISTS ("
+        "SELECT 1 FROM tasks t WHERE t.account_id=a.id AND t.bot_key=$1 "
+        f"AND t.status IN ('done','running') {win})"
+    )
 
 
 async def free_count(key: str) -> int:
-    """اکانت‌هایی که هنوز برای این بات استفاده نشدن."""
-    return await db.pool.fetchval("SELECT count(*) " + FREE_SQL, key)
+    bd = await get_bot(key)
+    return await db.pool.fetchval("SELECT count(*) " + free_sql(bool(bd and bd.get("daily"))), key)
 
 
 # ---------- کلاینت و مرحله‌ها ----------
@@ -210,12 +216,21 @@ def pw_proxy(proxy):
     return p
 
 
-async def browse(url: str, proxy, step):
+async def page_text(page) -> str:
+    try:
+        txt = await page.inner_text("body")
+    except Exception:
+        return ""
+    return " | ".join(l.strip() for l in txt.splitlines() if l.strip())[:700]
+
+
+async def browse(url: str, proxy, step) -> list[str]:
     """مینی‌اپ رو توی Chromium بدون صفحه باز می‌کنه و کارهای تعریف‌شده رو انجام می‌ده."""
     try:
         from playwright.async_api import async_playwright
     except ImportError:
         raise RuntimeError("Playwright نصب نیست (باید با Dockerfile دیپلوی بشه)")
+    notes = []
     async with WEB_SEM:
         async with async_playwright() as p:
             browser = await p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
@@ -233,9 +248,14 @@ async def browse(url: str, proxy, step):
                         await page.get_by_text(act["click"]).first.click(timeout=15000)
                     elif "wait" in act:
                         await asyncio.sleep(random.uniform(*act["wait"]))
+                    elif act.get("dump"):
+                        notes.append("📄 " + await page_text(page))
                     await asyncio.sleep(random.uniform(1, 3))
+                if step.get("dump"):
+                    notes.append("📄 " + await page_text(page))
             finally:
                 await browser.close()
+    return notes
 
 
 def _sub(x, repl: dict):
@@ -296,7 +316,7 @@ async def do_step(client, bot, step, ref, proxy=None):
             return await join_from_message(client, msg)
     elif act == "open_webapp":
         url = await webview_url(client, bot, step, ref)
-        await browse(url, proxy, step)
+        return await browse(url, proxy, step)
     elif act == "webapp_http":
         url = await webview_url(client, bot, step, ref)
         return await webapp_http(url, proxy, step, ref)
@@ -315,7 +335,17 @@ async def do_step(client, bot, step, ref, proxy=None):
         raise RuntimeError(f"دکمه پیدا نشد: {want}")
 
 
-async def execute(row, bd, ref):
+STEP_FA = {
+    "start": "▶️ استارت", "send": "💬 ارسال پیام", "join_channels": "📢 جوین کانال‌ها",
+    "click_button": "🖱 کلیک دکمه", "open_webapp": "🌐 مینی‌اپ", "webapp_http": "🔌 درخواست API",
+}
+
+
+def describe(step) -> str:
+    return step.get("label") or STEP_FA.get(step["do"], step["do"])
+
+
+async def execute(row, bd, ref, progress=None):
     client = make_client(db.dec(row["session"]), row["proxy"])
     await client.connect()
     try:
@@ -324,18 +354,20 @@ async def execute(row, bd, ref):
         notes = []
         for step in bd["steps"]:
             notes += (await do_step(client, bd["bot"], step, ref, row["proxy"])) or []
+            if progress and step["do"] != "wait":
+                await progress(f"✔️ {describe(step)}")
         return notes
     finally:
         await client.disconnect()
 
 
 # ---------- اجرای سفارش ----------
-async def reserve(key: str, ref: str, count: int):
+async def reserve(key: str, ref: str, count: int, daily: bool = False):
     """اکانت‌های آزاد رو اتمیک رزرو می‌کنه تا سفارش‌های هم‌زمان یه اکانت رو نگیرن."""
     async with db.pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(7001)")
-            rows = await conn.fetch("SELECT a.* " + FREE_SQL + " ORDER BY a.id LIMIT $2", key, count)
+            rows = await conn.fetch("SELECT a.* " + free_sql(daily) + " ORDER BY a.id LIMIT $2", key, count)
             for r in rows:
                 await conn.execute(
                     """INSERT INTO tasks(account_id, bot_key, ref, status)
@@ -352,7 +384,7 @@ async def run_order(key: str, ref: str, count: int, notify):
     bd = await get_bot(key)
     if not bd or validate(bd):
         return await notify("😕 این بات گم شده یا رفته مرخصی!")
-    rows = await reserve(key, ref, count)
+    rows = await reserve(key, ref, count, bool(bd.get("daily")))
     if not rows:
         return await notify("😅 جا نیست! هیچ اکانت آزادی برای این بات نمونده 🚌")
     total = len(rows)
@@ -367,8 +399,12 @@ async def run_order(key: str, ref: str, count: int, notify):
                 await asyncio.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
             status, detail = "done", ""
             try:
-                notes = await execute(row, bd, ref)
-                detail = "; ".join(notes)[:300]
+                prog = None
+                if bd.get("notify_steps"):
+                    async def prog(t, _p=row["phone"]):
+                        await notify(None, f"📞 {_p}\n{t}")
+                notes = await execute(row, bd, ref, prog)
+                detail = "; ".join(notes)[:1200]
             except SessionDead:
                 status, detail = "failed", "سشن مرده"
                 await db.pool.execute("UPDATE accounts SET status='dead' WHERE id=$1", row["id"])
