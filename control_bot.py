@@ -148,6 +148,8 @@ async def all_bots():
 async def ensure_schema():
     """جدول سفارش‌ها رو اگه نبود می‌سازه (مستقل از نسخه db.py)."""
     await db.pool.execute(ORDERS_SQL)
+    # اگه سرور وسط کار ریستارت شده، اکانت‌های «در حال اجرا» دوباره آزاد بشن
+    await db.pool.execute("UPDATE tasks SET status='failed', detail='سرور ریستارت شد' WHERE status='running'")
 
 
 @router.error()
