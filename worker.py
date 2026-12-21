@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import random
@@ -291,7 +292,7 @@ async def browse(url: str, proxy, step) -> list[str]:
 
 
 def _sub(x, repl: dict):
-    """جایگزینی {init_data} و {ref} توی رشته‌ها، دیکشنری‌ها و لیست‌ها."""
+    """جایگزینی {init_data}، {init_data_b64} و {ref} توی رشته‌ها، دیکشنری‌ها و لیست‌ها."""
     if isinstance(x, str):
         for k, v in repl.items():
             x = x.replace("{" + k + "}", v)
@@ -384,7 +385,8 @@ async def webapp_http(url: str, proxy, step, ref) -> list[str]:
     init = (parse_qs(urlparse(url).fragment).get("tgWebAppData") or [""])[0]
     if not init:
         raise RuntimeError("initData توی لینک مینی‌اپ پیدا نشد")
-    repl = {"init_data": init, "ref": ref}
+    init_b64 = base64.b64encode(init.encode("utf-8")).decode("ascii")
+    repl = {"init_data": init, "init_data_b64": init_b64, "ref": ref}
     async with aiohttp.ClientSession(headers={"User-Agent": MOBILE_UA}) as s:
         for r in step["requests"]:
             r = _sub(r, repl)
