@@ -23,7 +23,7 @@ LINK = re.compile(r"(?:https?://)?(?:t|telegram)\.me/(\+|joinchat/)?([A-Za-z0-9_
 USERNAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")
 SKIP_NAMES = {"share", "addstickers", "addemoji", "addtheme", "setlanguage", "proxy",
               "socks", "c", "addlist", "boost", "giftcode", "invoice", "login", "iv", "m"}
-ALLOWED = {"start", "send", "wait", "join_channels", "click_button", "open_webapp", "webapp_http"}
+ALLOWED = {"start", "send", "wait", "join_channels", "click_button", "open_webapp", "webapp_http", "join"}
 
 
 class SessionDead(Exception):
@@ -52,6 +52,8 @@ def validate(d) -> str | None:
             return f"مرحله {s['do']} باید text داشته باشه."
         if s["do"] in ("open_webapp", "webapp_http") and not (s.get("app") or s.get("button") or s.get("menu")):
             return f"مرحله {s['do']} باید یکی از app یا button یا menu رو داشته باشه."
+        if s["do"] == "join" and not (isinstance(s.get("targets"), list) and s["targets"]):
+            return "مرحله join باید لیست targets داشته باشه (یوزرنیم یا لینک کانال‌ها)."
         if s["do"] == "webapp_http" and not s.get("discover") and not (isinstance(s.get("requests"), list) and s["requests"]):
             return "مرحله webapp_http باید لیست requests داشته باشه."
     return None
@@ -378,6 +380,28 @@ async def webapp_http(url: str, proxy, step, ref) -> list[str]:
     return notes
 
 
+async def join_targets(client, targets) -> list[str]:
+    """جوین کانال/گروه‌هایی که اسمشون رو خودمون می‌دیم (@name یا لینک t.me)."""
+    notes = []
+    for t in targets:
+        t = str(t).strip()
+        m = LINK.search(t)
+        invite, name = (m.group(1), m.group(2)) if m else (None, t.lstrip("@"))
+        try:
+            if invite:
+                await client(ImportChatInviteRequest(name))
+            else:
+                await client(JoinChannelRequest(name))
+        except UserAlreadyParticipantError:
+            pass
+        except FloodWaitError:
+            raise
+        except Exception as e:
+            notes.append(f"{name}: {type(e).__name__}")
+        await asyncio.sleep(random.uniform(3, 8))
+    return notes
+
+
 async def do_step(client, bot, step, ref, proxy=None):
     act = step["do"]
     if act == "start":
@@ -387,6 +411,8 @@ async def do_step(client, bot, step, ref, proxy=None):
     elif act == "wait":
         lo, hi = step["sec"]
         await asyncio.sleep(random.uniform(lo, hi))
+    elif act == "join":
+        return await join_targets(client, step["targets"])
     elif act == "join_channels":
         msg = await last_msg(client, bot)
         if msg:
@@ -410,7 +436,7 @@ async def do_step(client, bot, step, ref, proxy=None):
 
 STEP_FA = {
     "start": "▶️ استارت", "send": "💬 ارسال پیام", "join_channels": "📢 جوین کانال‌ها",
-    "click_button": "🖱 کلیک دکمه", "open_webapp": "🌐 مینی‌اپ", "webapp_http": "🔌 درخواست API",
+    "click_button": "🖱 کلیک دکمه", "join": "📢 جوین کانال/چت", "open_webapp": "🌐 مینی‌اپ", "webapp_http": "🔌 درخواست API",
 }
 
 
