@@ -313,7 +313,7 @@ KEYS = ("api", "case", "open", "free", "auth", "login", "user", "spin", "bonus",
 MEDIA = re.compile(r"\.(webp|png|jpe?g|gif|svg|tgs|woff2?|ttf|mp4|webm|css|ico|lottie)(\?|$)", re.I)
 
 
-async def discover_api(url: str, px, find=None) -> list[str]:
+async def discover_api(url: str, px, find=None, quiet: bool = False) -> list[str]:
     """صفحه و فایل‌های JS مینی‌اپ رو می‌خونه؛ آدرس‌های API و (با find) تکه‌کدهای اطراف کلمه‌ها رو برمی‌گردونه."""
     import aiohttp
 
@@ -347,9 +347,10 @@ async def discover_api(url: str, px, find=None) -> list[str]:
                     found[m] = None
             for ref in re.findall(r'static/chunks/[\w\-./%]+\.js', js):  # چانک‌های Next.js
                 queue.append("/_next/" + ref)
-    notes.append(f"📦 {len(bundles)} فایل JS خونده شد")
-    hits = [i for i in found if any(k in i.lower() for k in KEYS)]
-    notes.append("🔗 " + " | ".join(hits)[:2200])
+    if not quiet:
+        notes.append(f"📦 {len(bundles)} فایل JS خونده شد")
+        hits = [i for i in found if any(k in i.lower() for k in KEYS)]
+        notes.append("🔗 " + " | ".join(hits)[:2200])
     for kw in find or []:
         n = 0
         for js in bundles.values():
@@ -366,7 +367,8 @@ async def discover_api(url: str, px, find=None) -> list[str]:
 
 
 async def webapp_http(url: str, proxy, step, ref) -> list[str]:
-    """بدون مرورگر: initData رو از لینک مینی‌اپ درمیاره و درخواست‌های API رو می‌فرسته."""
+    """بدون مرورگر: initData رو از لینک مینی‌اپ درمیاره و درخواست‌های API رو می‌فرسته.
+    discover + requests می‌تونن توی یه مرحله با هم بیان."""
     import aiohttp
     from urllib.parse import parse_qs
 
@@ -375,7 +377,9 @@ async def webapp_http(url: str, proxy, step, ref) -> list[str]:
     if proxy and not px:
         notes.append("پروکسی socks برای HTTP استفاده نشد")
     if step.get("discover"):
-        return notes + await discover_api(url, px, step.get("find"))
+        notes += await discover_api(url, px, step.get("find"), bool(step.get("quiet")))
+    if not step.get("requests"):
+        return notes
 
     init = (parse_qs(urlparse(url).fragment).get("tgWebAppData") or [""])[0]
     if not init:
@@ -385,20 +389,27 @@ async def webapp_http(url: str, proxy, step, ref) -> list[str]:
         for r in step["requests"]:
             r = _sub(r, repl)
             method = r.get("method", "GET").upper()
+            headers = {**_sub(step.get("headers") or {}, repl), **(r.get("headers") or {})}
             async with s.request(
-                method, r["url"], headers=r.get("headers"), json=r.get("json"),
+                method, r["url"], headers=headers, json=r.get("json"),
                 params=r.get("params"), proxy=px, timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 path = urlparse(r["url"]).path
                 text = await resp.text()
-                if resp.status >= 400:
-                    raise RuntimeError(f"{method} {path} → {resp.status} {text[:200]}")
-                notes.append(f"{method} {path} → {resp.status}" + (f": {text[:300]}" if r.get("show") else ""))
-                for name, dotted in (r.get("save") or {}).items():  # ذخیره‌ی مقدار از جواب، مثلا توکن
-                    v = json.loads(text)
-                    for part in dotted.split("."):
-                        v = v[int(part)] if isinstance(v, list) else v[part]
-                    repl[name] = str(v)
+                show = r.get("show")
+                limit = 300 if show is True else int(show or 0)
+                line = f"{method} {path} → {resp.status}"
+                if limit:
+                    line += ": " + " ".join(text[:limit].split())
+                if resp.status >= 400 and not r.get("allow_error"):
+                    raise RuntimeError(line if limit else f"{line}: " + " ".join(text[:200].split()))
+                notes.append(line)
+                if resp.status < 400:
+                    for name, dotted in (r.get("save") or {}).items():  # ذخیره‌ی مقدار از جواب، مثلا توکن
+                        v = json.loads(text)
+                        for part in dotted.split("."):
+                            v = v[int(part)] if isinstance(v, list) else v[part]
+                        repl[name] = str(v)
             await asyncio.sleep(random.uniform(1, 3))
     return notes
 
