@@ -15,11 +15,15 @@ import db
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
+# سرعت: چندتا اکانت هم‌زمان و فاصله‌ی تصادفی بین شروعشون (ثانیه)
+CONCURRENCY = int(os.getenv("CONCURRENCY", "3"))
+MIN_DELAY = float(os.getenv("MIN_DELAY", "5"))
+MAX_DELAY = float(os.getenv("MAX_DELAY", "20"))
 LINK = re.compile(r"(?:https?://)?(?:t|telegram)\.me/(\+|joinchat/)?([A-Za-z0-9_-]+)")
 USERNAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")
 SKIP_NAMES = {"share", "addstickers", "addemoji", "addtheme", "setlanguage", "proxy",
               "socks", "c", "addlist", "boost", "giftcode", "invoice", "login", "iv", "m"}
-ALLOWED = {"start", "send", "wait", "join_channels", "click_button"}
+ALLOWED = {"start", "send", "wait", "join_channels", "click_button", "open_webapp", "webapp_http"}
 
 
 class SessionDead(Exception):
@@ -46,6 +50,10 @@ def validate(d) -> str | None:
             return "مرحله wait باید sec:[کمترین, بیشترین] داشته باشه."
         if s["do"] in ("click_button", "send") and not s.get("text"):
             return f"مرحله {s['do']} باید text داشته باشه."
+        if s["do"] in ("open_webapp", "webapp_http") and not (s.get("app") or s.get("button") or s.get("menu")):
+            return f"مرحله {s['do']} باید یکی از app یا button یا menu رو داشته باشه."
+        if s["do"] == "webapp_http" and not (isinstance(s.get("requests"), list) and s["requests"]):
+            return "مرحله webapp_http باید لیست requests داشته باشه."
     return None
 
 
@@ -74,7 +82,7 @@ def parse_ref(text: str, bot: str) -> str | None:
 
 
 FREE_SQL = """FROM accounts a WHERE a.status='active' AND NOT EXISTS (
-    SELECT 1 FROM tasks t WHERE t.account_id=a.id AND t.bot_key=$1 AND t.status='done')"""
+    SELECT 1 FROM tasks t WHERE t.account_id=a.id AND t.bot_key=$1 AND t.status IN ('done','running'))"""
 
 
 async def free_count(key: str) -> int:
@@ -139,7 +147,141 @@ async def join_from_message(client, msg) -> list[str]:
     return notes
 
 
-async def do_step(client, bot, step, ref):
+# ---------- مینی‌اپ ----------
+WEB_SEM = asyncio.Semaphore(1)  # هر بار فقط یه مرورگر (رم)
+MOBILE_UA = (
+    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+)
+
+
+async def webview_url(client, bot, step, ref) -> str:
+    """از طرف اکانت، لینک مینی‌اپ (با اطلاعات لاگین) رو از تلگرام می‌گیره."""
+    from telethon import utils
+    from telethon.tl.functions.messages import (
+        RequestAppWebViewRequest,
+        RequestSimpleWebViewRequest,
+        RequestWebViewRequest,
+    )
+    from telethon.tl.functions.users import GetFullUserRequest
+    from telethon.tl.types import InputBotAppShortName
+
+    peer = await client.get_input_entity(bot)
+    user = utils.get_input_user(peer)
+    param = step.get("start_param", "{ref}").format(ref=ref)
+
+    if step.get("app"):  # لینک مستقیم t.me/bot/app?startapp=...
+        res = await client(RequestAppWebViewRequest(
+            peer=peer, app=InputBotAppShortName(bot_id=user, short_name=step["app"]),
+            platform="android", write_allowed=True, start_param=param,
+        ))
+    elif step.get("button"):  # دکمه‌ی وب‌اپ توی آخرین پیام بات
+        msg = await last_msg(client, bot)
+        btn = None
+        for row in (msg.buttons if msg else None) or []:
+            for b in row:
+                if step["button"] in b.text and getattr(b.button, "url", None):
+                    btn = b.button
+        if not btn:
+            raise RuntimeError(f"دکمه‌ی وب‌اپ پیدا نشد: {step['button']}")
+        if type(btn).__name__ == "KeyboardButtonSimpleWebView":
+            res = await client(RequestSimpleWebViewRequest(bot=user, platform="android", url=btn.url))
+        else:
+            res = await client(RequestWebViewRequest(peer=peer, bot=user, platform="android", url=btn.url))
+    else:  # دکمه‌ی منوی خود بات
+        full = await client(GetFullUserRequest(user))
+        mb = getattr(full.full_user.bot_info, "menu_button", None)
+        url = getattr(mb, "url", None)
+        if not url:
+            raise RuntimeError("این بات دکمه‌ی منوی مینی‌اپ نداره")
+        res = await client(RequestWebViewRequest(
+            peer=peer, bot=user, platform="android", from_bot_menu=True, url=url, start_param=param,
+        ))
+    return res.url
+
+
+def pw_proxy(proxy):
+    if not proxy:
+        return None
+    u = urlparse(proxy)
+    p = {"server": f"{u.scheme}://{u.hostname}:{u.port}"}
+    if u.username:
+        p["username"], p["password"] = u.username, u.password
+    return p
+
+
+async def browse(url: str, proxy, step):
+    """مینی‌اپ رو توی Chromium بدون صفحه باز می‌کنه و کارهای تعریف‌شده رو انجام می‌ده."""
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        raise RuntimeError("Playwright نصب نیست (باید با Dockerfile دیپلوی بشه)")
+    async with WEB_SEM:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                ctx = await browser.new_context(
+                    user_agent=MOBILE_UA, viewport={"width": 390, "height": 844},
+                    is_mobile=True, has_touch=True, proxy=pw_proxy(proxy),
+                )
+                page = await ctx.new_page()
+                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                lo, hi = step.get("wait", [8, 15])
+                await asyncio.sleep(random.uniform(lo, hi))
+                for act in step.get("actions", []):
+                    if "click" in act:
+                        await page.get_by_text(act["click"]).first.click(timeout=15000)
+                    elif "wait" in act:
+                        await asyncio.sleep(random.uniform(*act["wait"]))
+                    await asyncio.sleep(random.uniform(1, 3))
+            finally:
+                await browser.close()
+
+
+def _sub(x, repl: dict):
+    """جایگزینی {init_data} و {ref} توی رشته‌ها، دیکشنری‌ها و لیست‌ها."""
+    if isinstance(x, str):
+        for k, v in repl.items():
+            x = x.replace("{" + k + "}", v)
+        return x
+    if isinstance(x, dict):
+        return {k: _sub(v, repl) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_sub(v, repl) for v in x]
+    return x
+
+
+async def webapp_http(url: str, proxy, step, ref) -> list[str]:
+    """بدون مرورگر: initData رو از لینک مینی‌اپ درمیاره و درخواست‌های API رو می‌فرسته."""
+    import aiohttp
+    from urllib.parse import parse_qs
+
+    init = (parse_qs(urlparse(url).fragment).get("tgWebAppData") or [""])[0]
+    if not init:
+        raise RuntimeError("initData توی لینک مینی‌اپ پیدا نشد")
+    repl = {"init_data": init, "ref": ref}
+    notes = []
+    px = proxy if proxy and proxy.startswith("http") else None
+    if proxy and not px:
+        notes.append("پروکسی socks برای HTTP استفاده نشد")
+    async with aiohttp.ClientSession(headers={"User-Agent": MOBILE_UA}) as s:
+        for r in step["requests"]:
+            r = _sub(r, repl)
+            method = r.get("method", "GET").upper()
+            async with s.request(
+                method, r["url"], headers=r.get("headers"), json=r.get("json"),
+                params=r.get("params"), proxy=px, timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                path = urlparse(r["url"]).path
+                if resp.status >= 400:
+                    body = (await resp.text())[:120]
+                    raise RuntimeError(f"{method} {path} → {resp.status} {body}")
+                notes.append(f"{method} {path} → {resp.status}")
+            await asyncio.sleep(random.uniform(1, 3))
+    return notes
+
+
+async def do_step(client, bot, step, ref, proxy=None):
     act = step["do"]
     if act == "start":
         await client.send_message(bot, f"/start {step.get('param', '{ref}').format(ref=ref)}".strip())
@@ -152,6 +294,12 @@ async def do_step(client, bot, step, ref):
         msg = await last_msg(client, bot)
         if msg:
             return await join_from_message(client, msg)
+    elif act == "open_webapp":
+        url = await webview_url(client, bot, step, ref)
+        await browse(url, proxy, step)
+    elif act == "webapp_http":
+        url = await webview_url(client, bot, step, ref)
+        return await webapp_http(url, proxy, step, ref)
     elif act == "click_button":
         msg = await last_msg(client, bot)
         want = step["text"]
@@ -175,50 +323,70 @@ async def execute(row, bd, ref):
             raise SessionDead()
         notes = []
         for step in bd["steps"]:
-            notes += (await do_step(client, bd["bot"], step, ref)) or []
+            notes += (await do_step(client, bd["bot"], step, ref, row["proxy"])) or []
         return notes
     finally:
         await client.disconnect()
 
 
 # ---------- اجرای سفارش ----------
+async def reserve(key: str, ref: str, count: int):
+    """اکانت‌های آزاد رو اتمیک رزرو می‌کنه تا سفارش‌های هم‌زمان یه اکانت رو نگیرن."""
+    async with db.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(7001)")
+            rows = await conn.fetch("SELECT a.* " + FREE_SQL + " ORDER BY a.id LIMIT $2", key, count)
+            for r in rows:
+                await conn.execute(
+                    """INSERT INTO tasks(account_id, bot_key, ref, status)
+                       VALUES($1,$2,$3,'running')
+                       ON CONFLICT (account_id, bot_key, ref)
+                       DO UPDATE SET status='running', detail='', created_at=now()""",
+                    r["id"], key, ref,
+                )
+    return rows
+
+
 async def run_order(key: str, ref: str, count: int, notify):
     """notify(متن_عمومی, متن_ادمین=None)"""
     bd = await get_bot(key)
     if not bd or validate(bd):
         return await notify("😕 این بات گم شده یا رفته مرخصی!")
-    rows = await db.pool.fetch(
-        "SELECT * " + FREE_SQL + " ORDER BY a.id LIMIT $2", key, count
-    )
+    rows = await reserve(key, ref, count)
     if not rows:
         return await notify("😅 جا نیست! هیچ اکانت آزادی برای این بات نمونده 🚌")
+    total = len(rows)
+    if total < count:
+        await notify(f"⚡️ فقط {total} تا جا بود، همونا رو می‌فرستیم 🚀")
 
-    ok = 0
-    for i, row in enumerate(rows):
-        status, detail = "done", ""
-        try:
-            notes = await execute(row, bd, ref)
-            detail = "; ".join(notes)[:300]
-            ok += 1
-        except SessionDead:
-            status, detail = "failed", "سشن مرده"
-            await db.pool.execute("UPDATE accounts SET status='dead' WHERE id=$1", row["id"])
-        except FloodWaitError as e:
-            status, detail = "failed", f"FloodWait {e.seconds}s"
-        except Exception as e:
-            status, detail = "failed", repr(e)[:300]
-        await db.pool.execute(
-            """INSERT INTO tasks(account_id, bot_key, ref, status, detail)
-               VALUES($1,$2,$3,$4,$5)
-               ON CONFLICT (account_id, bot_key, ref)
-               DO UPDATE SET status=$4, detail=$5, created_at=now()""",
-            row["id"], key, ref, status, detail,
-        )
-        icon = "✅" if status == "done" else "❌"
-        await notify(
-            f"{icon} اکانت {i + 1} از {len(rows)} " + ("گل زد! 🎯⚽️" if status == "done" else "نشد، بیخیال 😅"),
-            f"{icon} {row['phone']} {detail}",
-        )
-        if i < len(rows) - 1:
-            await asyncio.sleep(random.uniform(60, 180))
-    await notify(f"🏁 تمام شد! {ok} از {len(rows)} تا موفق " + ("🎉🔥 عالی بود!" if ok == len(rows) else "💪"))
+    sem = asyncio.Semaphore(CONCURRENCY)
+
+    async def job(i, row):
+        async with sem:
+            if i:
+                await asyncio.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
+            status, detail = "done", ""
+            try:
+                notes = await execute(row, bd, ref)
+                detail = "; ".join(notes)[:300]
+            except SessionDead:
+                status, detail = "failed", "سشن مرده"
+                await db.pool.execute("UPDATE accounts SET status='dead' WHERE id=$1", row["id"])
+            except FloodWaitError as e:
+                status, detail = "failed", f"FloodWait {e.seconds}s"
+            except Exception as e:
+                status, detail = "failed", repr(e)[:300]
+            await db.pool.execute(
+                "UPDATE tasks SET status=$4, detail=$5, created_at=now() WHERE account_id=$1 AND bot_key=$2 AND ref=$3",
+                row["id"], key, ref, status, detail,
+            )
+            icon = "✅" if status == "done" else "❌"
+            await notify(
+                f"{icon} اکانت {i + 1} از {total} " + ("گل زد! 🎯⚽️" if status == "done" else "نشد، بیخیال 😅"),
+                f"{icon} {row['phone']} {detail}",
+            )
+            return status == "done"
+
+    results = await asyncio.gather(*(job(i, r) for i, r in enumerate(rows)), return_exceptions=True)
+    ok = sum(1 for r in results if r is True)
+    await notify(f"🏁 تمام شد! {ok} از {total} تا موفق " + ("🎉🔥 عالی بود!" if ok == total else "💪"))
