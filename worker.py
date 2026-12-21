@@ -75,12 +75,13 @@ async def get_bot(key: str):
 
 
 def parse_ref(text: str, bot: str) -> str | None:
-    """لینک کامل یا فقط پارامتر start رو می‌گیره؛ نامعتبر = None."""
+    """لینک کامل یا فقط پارامتر start/startapp رو می‌گیره؛ نامعتبر = None."""
     text = text.strip()
-    if "start=" in text:
+    m = re.search(r"(?:^|[?&])(?:start|startapp)=([^&#\s]+)", text)
+    if m:
         if bot.lstrip("@").lower() not in text.lower():
             return None
-        text = text.split("start=")[-1].split("&")[0]
+        text = m.group(1)
     return text if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text) else None
 
 
@@ -223,7 +224,10 @@ async def webview_url(client, bot, step, ref) -> str:
             if type(raw).__name__ == "KeyboardButtonSimpleWebView":
                 res = await client(RequestSimpleWebViewRequest(bot=user, platform="android", url=raw.url))
             else:
-                res = await client(RequestWebViewRequest(peer=peer, bot=user, platform="android", url=raw.url))
+                extra = {"start_param": param} if "start_param" in step else {}
+                res = await client(RequestWebViewRequest(
+                    peer=peer, bot=user, platform="android", url=raw.url, **extra,
+                ))
             return res.url
         seen = btn if not msg else []
         # پیدا نشد: دکمه‌ی منوی خود بات رو امتحان می‌کنیم
@@ -257,6 +261,66 @@ async def page_text(page) -> str:
     return " | ".join(l.strip() for l in txt.splitlines() if l.strip())[:700]
 
 
+DIRS = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
+
+
+async def body_text(page) -> str:
+    try:
+        return await page.inner_text("body")
+    except Exception:
+        return ""
+
+
+async def touch_swipe(cdp, x, y, dx, dy, steps=6):
+    """کشیدن انگشت روی صفحه (برای بازی‌هایی که با سوایپ کنترل می‌شن)."""
+    send = lambda t, pts: cdp.send("Input.dispatchTouchEvent", {"type": t, "touchPoints": pts})
+    await send("touchStart", [{"x": x, "y": y}])
+    for i in range(1, steps + 1):
+        await send("touchMove", [{"x": x + dx * i / steps, "y": y + dy * i / steps}])
+        await asyncio.sleep(0.01)
+    await send("touchEnd", [])
+
+
+def _rng(v, default):
+    if v is None:
+        return default
+    return (v, v) if isinstance(v, (int, float)) else tuple(v)
+
+
+async def run_actions(page, cdp, actions, notes):
+    for act in actions:
+        pause = (1, 3)
+        if "click" in act:
+            await page.get_by_text(act["click"]).first.click(timeout=15000)
+        elif "tap" in act:
+            x, y = act["tap"]
+            await page.touchscreen.tap(x, y)
+            pause = (0.05, 0.15)
+        elif "key" in act:
+            await page.keyboard.press(act["key"])
+            pause = (0.05, 0.15)
+        elif "swipe" in act:
+            dx, dy = DIRS[act["swipe"]]
+            d = act.get("dist", 150)
+            await touch_swipe(cdp, 195, 420, dx * d, dy * d)
+            pause = (0.05, 0.15)
+        elif "wait" in act:
+            await asyncio.sleep(random.uniform(*_rng(act["wait"], (1, 1))))
+            continue
+        elif "repeat" in act:
+            for _ in range(int(act["repeat"])):
+                await run_actions(page, cdp, act["actions"], notes)
+            pause = (0.05, 0.15)
+        elif "repeat_until" in act:  # تکرار تا وقتی که این متن توی صفحه ظاهر بشه
+            for _ in range(int(act.get("max", 30))):
+                if act["repeat_until"] in await body_text(page):
+                    break
+                await run_actions(page, cdp, act["actions"], notes)
+        elif act.get("dump"):
+            notes.append("📄 " + await page_text(page))
+        await asyncio.sleep(random.uniform(*_rng(act.get("pause"), pause)))
+
+
 async def browse(url: str, proxy, step) -> list[str]:
     """مینی‌اپ رو توی Chromium بدون صفحه باز می‌کنه و کارهای تعریف‌شده رو انجام می‌ده."""
     try:
@@ -273,17 +337,11 @@ async def browse(url: str, proxy, step) -> list[str]:
                     is_mobile=True, has_touch=True, proxy=pw_proxy(proxy),
                 )
                 page = await ctx.new_page()
+                cdp = await ctx.new_cdp_session(page)
                 await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 lo, hi = step.get("wait", [8, 15])
                 await asyncio.sleep(random.uniform(lo, hi))
-                for act in step.get("actions", []):
-                    if "click" in act:
-                        await page.get_by_text(act["click"]).first.click(timeout=15000)
-                    elif "wait" in act:
-                        await asyncio.sleep(random.uniform(*act["wait"]))
-                    elif act.get("dump"):
-                        notes.append("📄 " + await page_text(page))
-                    await asyncio.sleep(random.uniform(1, 3))
+                await run_actions(page, cdp, step.get("actions", []), notes)
                 if step.get("dump"):
                     notes.append("📄 " + await page_text(page))
             finally:
