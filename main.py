@@ -11,6 +11,7 @@ from aiohttp import web
 
 import db
 from control_bot import router
+from wizard import router as wizard_router
 
 
 async def health(request):
@@ -30,6 +31,7 @@ async def main():
     await start_web()
     bot = Bot(os.environ["BOT_TOKEN"])
     dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(wizard_router)  # باید قبل از control_bot باشه
     dp.include_router(router)
     await dp.start_polling(bot)
 
