@@ -3,7 +3,7 @@ import json
 import os
 import random
 import re
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError, UserAlreadyParticipantError
@@ -52,7 +52,7 @@ def validate(d) -> str | None:
             return f"مرحله {s['do']} باید text داشته باشه."
         if s["do"] in ("open_webapp", "webapp_http") and not (s.get("app") or s.get("button") or s.get("menu")):
             return f"مرحله {s['do']} باید یکی از app یا button یا menu رو داشته باشه."
-        if s["do"] == "webapp_http" and not (isinstance(s.get("requests"), list) and s["requests"]):
+        if s["do"] == "webapp_http" and not s.get("discover") and not (isinstance(s.get("requests"), list) and s["requests"]):
             return "مرحله webapp_http باید لیست requests داشته باشه."
     return None
 
@@ -108,9 +108,38 @@ def make_client(session: str, proxy: str | None) -> TelegramClient:
     return TelegramClient(StringSession(session), API_ID, API_HASH, proxy=parse_proxy(proxy))
 
 
-async def last_msg(client, bot):
-    msgs = await client.get_messages(bot, limit=1)
-    return msgs[0] if msgs else None
+def _flat_buttons(msg):
+    return [b for row in (msg.buttons or []) for b in row]
+
+
+async def last_msg(client, bot, timeout: int = 16):
+    """آخرین پیامی که خود بات فرستاده (پیام‌های خودمون حساب نمی‌شن)."""
+    end = asyncio.get_event_loop().time() + timeout
+    while True:
+        for m in await client.get_messages(bot, limit=5):
+            if not m.out:
+                return m
+        if asyncio.get_event_loop().time() >= end:
+            return None
+        await asyncio.sleep(2)
+
+
+async def find_button(client, bot, want: str, timeout: int = 20):
+    """دکمه‌ای که متنش want رو داره بین پیام‌های اخیر بات پیدا می‌کنه.
+    موفق: (پیام, دکمه) | ناموفق: (None, لیست متن دکمه‌هایی که دیده)"""
+    end = asyncio.get_event_loop().time() + timeout
+    while True:
+        seen = []
+        for m in await client.get_messages(bot, limit=8):
+            if m.out:
+                continue
+            for b in _flat_buttons(m):
+                seen.append(b.text)
+                if want in b.text:
+                    return m, b
+        if asyncio.get_event_loop().time() >= end:
+            return None, seen
+        await asyncio.sleep(2)
 
 
 async def join_from_message(client, msg) -> list[str]:
@@ -181,28 +210,29 @@ async def webview_url(client, bot, step, ref) -> str:
             peer=peer, app=InputBotAppShortName(bot_id=user, short_name=step["app"]),
             platform="android", write_allowed=True, start_param=param,
         ))
-    elif step.get("button"):  # دکمه‌ی وب‌اپ توی آخرین پیام بات
-        msg = await last_msg(client, bot)
-        btn = None
-        for row in (msg.buttons if msg else None) or []:
-            for b in row:
-                if step["button"] in b.text and getattr(b.button, "url", None):
-                    btn = b.button
-        if not btn:
-            raise RuntimeError(f"دکمه‌ی وب‌اپ پیدا نشد: {step['button']}")
-        if type(btn).__name__ == "KeyboardButtonSimpleWebView":
-            res = await client(RequestSimpleWebViewRequest(bot=user, platform="android", url=btn.url))
-        else:
-            res = await client(RequestWebViewRequest(peer=peer, bot=user, platform="android", url=btn.url))
-    else:  # دکمه‌ی منوی خود بات
-        full = await client(GetFullUserRequest(user))
-        mb = getattr(full.full_user.bot_info, "menu_button", None)
-        url = getattr(mb, "url", None)
-        if not url:
-            raise RuntimeError("این بات دکمه‌ی منوی مینی‌اپ نداره")
-        res = await client(RequestWebViewRequest(
-            peer=peer, bot=user, platform="android", from_bot_menu=True, url=url, start_param=param,
-        ))
+        return res.url
+
+    seen = []
+    if step.get("button"):  # دکمه‌ی وب‌اپ توی پیام‌های بات
+        msg, btn = await find_button(client, bot, step["button"])
+        if msg and getattr(btn.button, "url", None):
+            raw = btn.button
+            if type(raw).__name__ == "KeyboardButtonSimpleWebView":
+                res = await client(RequestSimpleWebViewRequest(bot=user, platform="android", url=raw.url))
+            else:
+                res = await client(RequestWebViewRequest(peer=peer, bot=user, platform="android", url=raw.url))
+            return res.url
+        seen = btn if not msg else []
+        # پیدا نشد: دکمه‌ی منوی خود بات رو امتحان می‌کنیم
+
+    full = await client(GetFullUserRequest(user))
+    mb = getattr(full.full_user.bot_info, "menu_button", None)
+    url = getattr(mb, "url", None)
+    if not url:
+        raise RuntimeError(f"دکمه‌ی وب‌اپ و منوی بات پیدا نشد. دکمه‌های دیده‌شده: {seen}")
+    res = await client(RequestWebViewRequest(
+        peer=peer, bot=user, platform="android", from_bot_menu=True, url=url, start_param=param,
+    ))
     return res.url
 
 
@@ -271,19 +301,61 @@ def _sub(x, repl: dict):
     return x
 
 
+JUNK = ("w3.org", "reactjs.org", "github.com", "telegram.org", "google", "gstatic", "mozilla", "npmjs",
+        "facebook.com", "twitter.com", "youtube.com", "schema.org", "apple.com", "microsoft.com",
+        "creativecommons", "sentry", "cloudflare", "fb.me")
+KEYS = ("api", "case", "open", "free", "auth", "login", "user", "spin", "bonus", "daily", "claim",
+        "gift", "init", "session", "token")
+
+
+async def discover_api(url: str, px) -> list[str]:
+    """صفحه و فایل‌های JS مینی‌اپ رو می‌خونه و آدرس‌های API رو پیدا می‌کنه."""
+    import aiohttp
+
+    base = url.split("#")[0]
+    found: dict[str, None] = {}
+    async with aiohttp.ClientSession(headers={"User-Agent": MOBILE_UA}) as s:
+        async def get(u):
+            async with s.get(u, proxy=px, timeout=aiohttp.ClientTimeout(total=30)) as r:
+                return r.status, await r.text(errors="ignore")
+
+        st, html = await get(base)
+        notes = [f"🔎 {urlparse(base).netloc} ({st}, {len(html)}B)"]
+        files = re.findall(r'(?:src|href)=["\']([^"\']+\.js[^"\']*)["\']', html)
+        for f in list(dict.fromkeys(files))[:10]:
+            try:
+                _, js = await get(urljoin(base, f))
+            except Exception:
+                continue
+            for m in re.findall(r'https?://[\w.\-]+(?::\d+)?(?:/[\w\-./{}$%]*)?', js):
+                if not any(j in m for j in JUNK):
+                    found[m] = None
+            for m in re.findall(r'["\'`](/[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-{}$.]+){1,5})["\'`]', js):
+                found[m] = None
+    hits = [i for i in found if any(k in i.lower() for k in KEYS)][:35]
+    others = [i for i in found if i.startswith("http") and i not in hits][:6]
+    notes.append("🔗 " + " | ".join(hits))
+    if others:
+        notes.append("🌐 " + " | ".join(others))
+    return notes
+
+
 async def webapp_http(url: str, proxy, step, ref) -> list[str]:
     """بدون مرورگر: initData رو از لینک مینی‌اپ درمیاره و درخواست‌های API رو می‌فرسته."""
     import aiohttp
     from urllib.parse import parse_qs
 
+    px = proxy if proxy and proxy.startswith("http") else None
+    notes = []
+    if proxy and not px:
+        notes.append("پروکسی socks برای HTTP استفاده نشد")
+    if step.get("discover"):
+        return notes + await discover_api(url, px)
+
     init = (parse_qs(urlparse(url).fragment).get("tgWebAppData") or [""])[0]
     if not init:
         raise RuntimeError("initData توی لینک مینی‌اپ پیدا نشد")
     repl = {"init_data": init, "ref": ref}
-    notes = []
-    px = proxy if proxy and proxy.startswith("http") else None
-    if proxy and not px:
-        notes.append("پروکسی socks برای HTTP استفاده نشد")
     async with aiohttp.ClientSession(headers={"User-Agent": MOBILE_UA}) as s:
         for r in step["requests"]:
             r = _sub(r, repl)
@@ -293,10 +365,15 @@ async def webapp_http(url: str, proxy, step, ref) -> list[str]:
                 params=r.get("params"), proxy=px, timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 path = urlparse(r["url"]).path
+                text = await resp.text()
                 if resp.status >= 400:
-                    body = (await resp.text())[:120]
-                    raise RuntimeError(f"{method} {path} → {resp.status} {body}")
-                notes.append(f"{method} {path} → {resp.status}")
+                    raise RuntimeError(f"{method} {path} → {resp.status} {text[:200]}")
+                notes.append(f"{method} {path} → {resp.status}" + (f": {text[:300]}" if r.get("show") else ""))
+                for name, dotted in (r.get("save") or {}).items():  # ذخیره‌ی مقدار از جواب، مثلا توکن
+                    v = json.loads(text)
+                    for part in dotted.split("."):
+                        v = v[int(part)] if isinstance(v, list) else v[part]
+                    repl[name] = str(v)
             await asyncio.sleep(random.uniform(1, 3))
     return notes
 
@@ -321,18 +398,14 @@ async def do_step(client, bot, step, ref, proxy=None):
         url = await webview_url(client, bot, step, ref)
         return await webapp_http(url, proxy, step, ref)
     elif act == "click_button":
-        msg = await last_msg(client, bot)
-        want = step["text"]
-        for row in (msg.buttons if msg else None) or []:
-            for b in row:
-                if want in b.text:
-                    try:
-                        await b.click()
-                    except Exception as e:
-                        if "Timeout" not in type(e).__name__:
-                            raise
-                    return
-        raise RuntimeError(f"دکمه پیدا نشد: {want}")
+        msg, btn = await find_button(client, bot, step["text"])
+        if not msg:
+            raise RuntimeError(f"دکمه پیدا نشد: {step['text']} | دکمه‌های دیده‌شده: {btn}")
+        try:
+            await btn.click()
+        except Exception as e:
+            if "Timeout" not in type(e).__name__:
+                raise
 
 
 STEP_FA = {
@@ -404,7 +477,7 @@ async def run_order(key: str, ref: str, count: int, notify):
                     async def prog(t, _p=row["phone"]):
                         await notify(None, f"📞 {_p}\n{t}")
                 notes = await execute(row, bd, ref, prog)
-                detail = "; ".join(notes)[:1200]
+                detail = "; ".join(notes)[:3000]
             except SessionDead:
                 status, detail = "failed", "سشن مرده"
                 await db.pool.execute("UPDATE accounts SET status='dead' WHERE id=$1", row["id"])
