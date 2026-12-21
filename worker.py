@@ -310,12 +310,16 @@ KEYS = ("api", "case", "open", "free", "auth", "login", "user", "spin", "bonus",
         "gift", "init", "session", "token")
 
 
-async def discover_api(url: str, px) -> list[str]:
-    """صفحه و فایل‌های JS مینی‌اپ رو می‌خونه و آدرس‌های API رو پیدا می‌کنه."""
+MEDIA = re.compile(r"\.(webp|png|jpe?g|gif|svg|tgs|woff2?|ttf|mp4|webm|css|ico|lottie)(\?|$)", re.I)
+
+
+async def discover_api(url: str, px, find=None) -> list[str]:
+    """صفحه و فایل‌های JS مینی‌اپ رو می‌خونه؛ آدرس‌های API و (با find) تکه‌کدهای اطراف کلمه‌ها رو برمی‌گردونه."""
     import aiohttp
 
     base = url.split("#")[0]
     found: dict[str, None] = {}
+    bundles: dict[str, str] = {}
     async with aiohttp.ClientSession(headers={"User-Agent": MOBILE_UA}) as s:
         async def get(u):
             async with s.get(u, proxy=px, timeout=aiohttp.ClientTimeout(total=30)) as r:
@@ -323,22 +327,41 @@ async def discover_api(url: str, px) -> list[str]:
 
         st, html = await get(base)
         notes = [f"🔎 {urlparse(base).netloc} ({st}, {len(html)}B)"]
-        files = re.findall(r'(?:src|href)=["\']([^"\']+\.js[^"\']*)["\']', html)
-        for f in list(dict.fromkeys(files))[:10]:
+        queue = list(dict.fromkeys(re.findall(r'(?:src|href)=["\']([^"\']+\.js[^"\']*)["\']', html)))
+        done = set()
+        while queue and len(done) < 40:
+            u = urljoin(base, queue.pop(0))
+            if u in done:
+                continue
+            done.add(u)
             try:
-                _, js = await get(urljoin(base, f))
+                _, js = await get(u)
             except Exception:
                 continue
+            bundles[u.rsplit("/", 1)[-1][:28]] = js
             for m in re.findall(r'https?://[\w.\-]+(?::\d+)?(?:/[\w\-./{}$%]*)?', js):
-                if not any(j in m for j in JUNK):
+                if not MEDIA.search(m) and not any(j in m for j in JUNK):
                     found[m] = None
-            for m in re.findall(r'["\'`](/[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-{}$.]+){1,5})["\'`]', js):
-                found[m] = None
-    hits = [i for i in found if any(k in i.lower() for k in KEYS)][:35]
-    others = [i for i in found if i.startswith("http") and i not in hits][:6]
-    notes.append("🔗 " + " | ".join(hits))
-    if others:
-        notes.append("🌐 " + " | ".join(others))
+            for m in re.findall(r'["\'`](/[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-{}$.]+){0,5})["\'`]', js):
+                if not MEDIA.search(m) and len(m) > 4:
+                    found[m] = None
+            for ref in re.findall(r'static/chunks/[\w\-./%]+\.js', js):  # چانک‌های Next.js
+                queue.append("/_next/" + ref)
+    notes.append(f"📦 {len(bundles)} فایل JS خونده شد")
+    hits = [i for i in found if any(k in i.lower() for k in KEYS)]
+    notes.append("🔗 " + " | ".join(hits)[:2200])
+    for kw in find or []:
+        n = 0
+        for js in bundles.values():
+            i = js.find(kw)
+            while i != -1 and n < 4:
+                notes.append(f"🧩 {kw}: " + " ".join(js[max(0, i - 90): i + 150].split()))
+                n += 1
+                i = js.find(kw, i + 250)
+            if n >= 4:
+                break
+        if n == 0:
+            notes.append(f"🧩 {kw}: پیدا نشد")
     return notes
 
 
@@ -352,7 +375,7 @@ async def webapp_http(url: str, proxy, step, ref) -> list[str]:
     if proxy and not px:
         notes.append("پروکسی socks برای HTTP استفاده نشد")
     if step.get("discover"):
-        return notes + await discover_api(url, px)
+        return notes + await discover_api(url, px, step.get("find"))
 
     init = (parse_qs(urlparse(url).fragment).get("tgWebAppData") or [""])[0]
     if not init:
