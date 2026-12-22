@@ -1,18 +1,20 @@
 """🧭 کشف بات: یه بات رو با یکی از اکانت‌ها استارت می‌زنه، چیزهای قابل‌انجام رو نشون می‌ده،
 هر چیزی که انتخاب کنی رو همون لحظه انجام می‌ده و آخرش از کارهات اسکریپت می‌سازه."""
 import asyncio
+import base64
 import json
 import re
 import time
 
 from aiogram import F, Router
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 import db
 import worker
-from control_bot import B_WIZ, BACK, IS_OWNER, MENU_TEXTS, OWNER_MENU, kb
+from control_bot import B_WIZ, BACK, IS_OWNER, MENU_TEXTS, OWNER_ID, OWNER_MENU, kb
 
 router = Router()
 SESS: dict[int, "Sess"] = {}
@@ -108,6 +110,8 @@ class Sess:
         self.popups: list[str] = []        # لینک تلگرامی که با کلیک باز شد
         self.opt = "ref"
         self.last = time.time()
+        self.born = time.time()
+        self.log: list[str] = []
 
     @property
     def count(self) -> int:
@@ -160,6 +164,22 @@ async def open_session(uid, tgbot, bot_name, mode) -> Sess:
     await client.send_message(bot_name, "/start")
     await asyncio.sleep(5)
     return s
+
+
+# ---------- عکس ----------
+async def grab_shot(s, timeout: int = 60) -> bytes:
+    res = await asyncio.wait_for(s.cdp.send("Page.captureScreenshot", {
+        "format": "jpeg", "quality": 60, "optimizeForSpeed": True,
+    }), timeout)
+    return base64.b64decode(res["data"])
+
+
+async def lighten(route):
+    """ویدیو و فونت رو لود نمی‌کنیم که سرور ضعیف نفس بکشه."""
+    if route.request.resource_type in ("media", "font"):
+        await route.abort()
+    else:
+        await route.continue_()
 
 
 # ---------- اسکن ----------
@@ -292,17 +312,37 @@ async def open_app(s: Sess, it: dict):
         raise RuntimeError("Playwright نصب نیست! این سرویس باید از نوع Docker باشه (نه Python)")
 
     async def stage(title: str, job, timeout: int):
+        """هر مرحله: یه پیام زنده که هر ۱۰ ثانیه زمان، رم و آخرین رویداد رو نشون می‌ده."""
+        add_log(s, f"شروع: {title}")
+        await set_checkpoint(f"{title} | @{s.bot} | {mem_info()}")
+        msg = None
         try:
-            await s.tgbot.send_message(s.uid, f"⏳ {title}...")
+            msg = await s.tgbot.send_message(s.uid, f"⏳ {title}... | {mem_info()}")
         except Exception:
             pass
-        s.last = time.time()
+        task, start = asyncio.ensure_future(job), time.time()
         try:
-            return await asyncio.wait_for(job, timeout)
-        except asyncio.TimeoutError:
-            raise RuntimeError(f"مرحله «{title}» بیشتر از {timeout} ثانیه طول کشید")
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=10)
+                s.last = time.time()
+                spent = int(time.time() - start)
+                if done:
+                    result = task.result()
+                    add_log(s, f"تمام: {title} ({spent}s) {mem_info()}")
+                    return result
+                if spent >= timeout:
+                    raise RuntimeError(f"مرحله «{title}» بیشتر از {timeout} ثانیه طول کشید")
+                if msg:
+                    try:
+                        await msg.edit_text(f"⏳ {title}... {spent}s | {mem_info()}\n{s.log[-1][:200]}")
+                    except Exception:
+                        pass
         except Exception as e:
-            raise RuntimeError(f"مرحله «{title}»: {type(e).__name__}: {str(e)[:300]}")
+            add_log(s, f"❌ {title}: {type(e).__name__}: {e}")
+            raise RuntimeError(redact(f"مرحله «{title}»: {type(e).__name__}: {str(e)[:300]}"))
+        finally:
+            if not task.done():
+                task.cancel()
 
     await close_browser(s)
     step = ({"menu": True} if it.get("menu") else
@@ -321,19 +361,35 @@ async def open_app(s: Sess, it: dict):
             s.ctx = await s.browser.new_context(
                 user_agent=worker.MOBILE_UA, viewport={"width": 390, "height": 844},
                 is_mobile=True, has_touch=True, proxy=worker.pw_proxy(s.row["proxy"]),
+                reduced_motion="reduce",
             )
+            await s.ctx.route("**/*", lighten)
             await s.ctx.add_init_script(BRIDGE_JS)
             s.page = await s.ctx.new_page()
             s.cdp = await s.ctx.new_cdp_session(s.page)
+            attach_logs(s)
             s.ctx.on("page", lambda p: asyncio.create_task(on_popup(s, p)))
 
-        await stage("۲/۳ روشن کردن مرورگر", launch(), 60)
-        await stage("۳/۳ لود صفحه‌ی مینی‌اپ", s.page.goto(url, wait_until="domcontentloaded", timeout=60000), 70)
+        await stage("۲/۳ روشن کردن مرورگر", launch(), 120)
+        await stage("۳/۳ لود صفحه‌ی مینی‌اپ", s.page.goto(url, wait_until="commit", timeout=90000), 100)
+
+        async def content():
+            try:  # اگه کامل نشد، با همون چیزی که لود شده ادامه می‌دیم
+                await s.page.wait_for_function(
+                    "() => document.body && (document.body.innerText.trim().length > 20 || document.querySelector('canvas,button'))",
+                    timeout=60000)
+            except Exception as e:
+                add_log(s, f"صفحه هنوز خالیه: {type(e).__name__}")
+
+        await stage("منتظر نمایش محتوا", content(), 75)
         await worker.settle(s.page)
         await asyncio.sleep(6)
     except BaseException:
+        await send_report(s.tgbot, s.uid, s, "🐞 باز کردن مینی‌اپ خطا خورد")
         await close_browser(s)
+        await set_checkpoint(None)
         raise
+    await set_checkpoint(None)
     s.in_app = True
     s.webapp = step
     return []
@@ -425,7 +481,7 @@ def build_script(s: Sess, opt: str, proof: str) -> dict:
 
 # ---------- نمایش ----------
 def keyboard(s: Sess):
-    bottom = [[("💾 ذخیره", "wz:save", "success"), ("❌ لغو", "wz:x", "danger")]]
+    bottom = [[("💾 ذخیره", "wz:save", "success"), ("🐞 دیباگ", "wz:debug"), ("❌ لغو", "wz:x", "danger")]]
     rows, row = [], []
     if s.in_app:
         if s.grid:
@@ -467,18 +523,29 @@ async def show(msg: Message, s: Sess, note: str = ""):
         return await msg.answer(f"{head}\n\n📄 {ctxt}\n\nیکی رو انتخاب کن 👇", reply_markup=keyboard(s))
     boxes = [cell_box(i) for i in range(GRID_COLS * GRID_ROWS)] if s.grid else [
         i if "x" in i else {"l": -99, "top": -99, "w": 0, "h": 0} for i in s.items]
-    await s.page.evaluate(DRAW_JS, boxes)
+    shot = None
     try:
-        shot = await s.page.screenshot(type="jpeg", quality=80)
+        await s.page.evaluate(DRAW_JS, boxes)
+        shot = await grab_shot(s)
+    except Exception as e:
+        add_log(s, f"عکس نشد: {type(e).__name__}: {e}")
     finally:
-        await s.page.evaluate(UNDRAW_JS)
+        try:
+            await s.page.evaluate(UNDRAW_JS)
+        except Exception:
+            pass
     canvas = await s.page.evaluate(
         "() => [...document.querySelectorAll('canvas')].some(c => c.clientWidth * c.clientHeight > innerWidth * innerHeight * 0.3)")
     if canvas:
         head += "\n🎮 بازی تشخیص داده شد: از فلش‌ها یا 🔲 شبکه استفاده کن"
     names = [f"{i + 1}. {(it.get('label') or it['t'] or 'آیکون')[:18]}" for i, it in enumerate(s.items)]
     caption = head + ("" if s.grid else "\n" + " | ".join(names))
-    await msg.answer_photo(BufferedInputFile(shot, "app.jpg"), caption=caption[:1000], reply_markup=keyboard(s))
+    if shot:
+        return await msg.answer_photo(BufferedInputFile(shot, "app.jpg"), caption=caption[:1000], reply_markup=keyboard(s))
+    # بدون عکس هم کار ادامه داره: لیست متنیِ شماره‌دار
+    body = await worker.page_text(s.page)
+    text = f"{head}\n⚠️ عکس گرفته نشد، لیست متنی:\n\n" + "\n".join(names) + f"\n\n📄 {body[:600]}"
+    await msg.answer(text[:4000], reply_markup=keyboard(s))
 
 
 async def act_and_show(c: CallbackQuery, s: Sess, job):
@@ -491,7 +558,8 @@ async def act_and_show(c: CallbackQuery, s: Sess, job):
         notes = await job()
         await show(c.message, s, "✅ انجام شد " + "; ".join(notes or []))
     except Exception as e:
-        await c.message.answer(f"💥 نشد: {e}"[:1000])
+        add_log(s, f"❌ {type(e).__name__}: {e}")
+        await c.message.answer(redact(f"💥 نشد: {type(e).__name__}: {e}")[:1000] + "\n🐞 برای جزئیات /debug")
         try:
             await show(c.message, s)
         except Exception:
@@ -501,6 +569,144 @@ async def act_and_show(c: CallbackQuery, s: Sess, job):
 
 
 # ---------- هندلرها ----------
+# ---------- دیباگ ----------
+T0 = time.time()
+
+
+def mem_info() -> str:
+    """رم مصرفی کانتینر / سقف (روی رندر رایگان 512MB)."""
+    def read(path):
+        try:
+            with open(path) as f:
+                return int(f.read().strip())
+        except Exception:
+            return None
+
+    used = read("/sys/fs/cgroup/memory.current") or read("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    limit = read("/sys/fs/cgroup/memory.max") or read("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    if not used:
+        return "RAM ?"
+    top = f"/{limit >> 20}" if limit and limit < 1 << 40 else ""
+    return f"RAM {used >> 20}{top}MB"
+
+
+def redact(text: str) -> str:
+    """اطلاعات ورود اکانت (initData) هیچ‌وقت توی لاگ نمیاد."""
+    text = re.sub(r"#\S*", "#…", str(text))
+    return re.sub(r"(tgWebAppData|initData|hash|signature)=[^&\s\"']+", r"\1=…", text)
+
+
+def add_log(s, line: str):
+    s.log.append(f"+{time.time() - s.born:.0f}s {redact(line)[:220]}")
+    del s.log[:-60]
+
+
+def attach_logs(s):
+    p = s.page
+    p.on("console", lambda m: add_log(s, f"console.{m.type}: {m.text}") if m.type in ("error", "warning") else None)
+    p.on("pageerror", lambda e: add_log(s, f"خطای JS: {e}"))
+    p.on("crash", lambda *_: add_log(s, "💀 صفحه کرش کرد (معمولاً کمبود رم)"))
+    p.on("requestfailed", lambda r: add_log(s, f"لود نشد: {r.url[:100]} ({r.failure})"))
+    p.on("response", lambda r: add_log(s, f"HTTP {r.status}: {r.url[:120]}")
+         if r.status >= 400 or r.request.resource_type == "document" else None)
+
+
+async def set_checkpoint(note: str | None):
+    """آخرین مرحله رو توی دیتابیس نگه می‌داره تا بعد از ریستارت معلوم بشه کجا مرد."""
+    try:
+        if note is None:
+            await db.pool.execute("DELETE FROM wz_debug WHERE id=1")
+        else:
+            await db.pool.execute(
+                "INSERT INTO wz_debug(id, note) VALUES(1,$1) ON CONFLICT (id) DO UPDATE SET note=$1", note)
+    except Exception:
+        pass
+
+
+async def send_report(tg, uid: int, s, title: str = "🐞 گزارش دیباگ"):
+    head = f"{title}\n{mem_info()} | روشن از {int(time.time() - T0)} ثانیه پیش | مرورگر قفله: {worker.WEB_SEM.locked()}"
+    if s:
+        head += f"\nبات: @{s.bot} | داخل مینی‌اپ: {s.in_app} | کارها: {s.count}"
+        if s.page:
+            try:
+                head += f"\nصفحه: {redact(s.page.url)[:150]}"
+            except Exception:
+                pass
+        head += "\n\nآخرین رویدادها:\n" + ("\n".join(s.log[-18:]) or "(چیزی ثبت نشده)")
+    else:
+        head += "\nنشست کشف فعالی نیست."
+    try:
+        await tg.send_message(uid, redact_keep_lines(head)[:4000])
+        if s and s.page:
+            shot = await grab_shot(s, 45)
+            await tg.send_photo(uid, BufferedInputFile(shot, "debug.jpg"), caption="📸 الان مرورگر اینو می‌بینه")
+    except Exception as e:
+        try:
+            await tg.send_message(uid, f"(عکس/گزارش کامل نشد: {type(e).__name__})")
+        except Exception:
+            pass
+
+
+def redact_keep_lines(text: str) -> str:
+    return "\n".join(redact(line) if "#" in line and "://" in line else line for line in text.split("\n"))
+
+
+async def self_test(tg, uid: int):
+    """/debug بدون نشست: مرورگر رو تست می‌کنه."""
+    lines = ["🧪 تست سلامت", mem_info()]
+    if worker.WEB_SEM.locked():
+        lines.append("مرورگر الان مشغوله (سفارش یا نشست کشف)، تست مرورگر رد شد.")
+        return await tg.send_message(uid, "\n".join(lines))
+    async with worker.WEB_SEM:
+        t = time.time()
+        try:
+            from playwright.async_api import async_playwright
+
+            async def run():
+                async with async_playwright() as p:
+                    b = await p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
+                    lines.append(f"✅ Chromium روشن شد ({time.time() - t:.1f}s) | {mem_info()}")
+                    page = await b.new_page()
+                    r = await page.goto("https://telegram.org", wait_until="commit", timeout=60000)
+                    lines.append(f"✅ اینترنت مرورگر: {r.status} ({time.time() - t:.1f}s)")
+                    await b.close()
+
+            await asyncio.wait_for(run(), 120)
+        except Exception as e:
+            lines.append(f"❌ {type(e).__name__}: {str(e)[:600]}")
+    await tg.send_message(uid, "\n".join(lines))
+
+
+@router.startup()
+async def on_boot(bot):
+    try:
+        await db.pool.execute("CREATE TABLE IF NOT EXISTS wz_debug (id INT PRIMARY KEY, note TEXT)")
+        note = await db.pool.fetchval("SELECT note FROM wz_debug WHERE id=1")
+        if note:
+            await set_checkpoint(None)
+            await bot.send_message(
+                OWNER_ID,
+                f"💀 سرویس وسط این مرحله ریستارت شد:\n{note}\n\nمعمولاً یعنی رم کم اومده. الان: {mem_info()}")
+    except Exception:
+        pass
+
+
+@router.message(IS_OWNER, Command("debug"))
+async def wz_debug_cmd(m: Message):
+    s = SESS.get(m.from_user.id)
+    if s:
+        await send_report(m.bot, m.from_user.id, s)
+    else:
+        await m.answer("⏳ دارم مرورگر رو تست می‌کنم (تا ۲ دقیقه)...")
+        await self_test(m.bot, m.from_user.id)
+
+
+@router.callback_query(IS_OWNER, F.data == "wz:debug")
+async def wz_debug_btn(c: CallbackQuery):
+    await c.answer("🐞")
+    await send_report(c.bot, c.from_user.id, SESS.get(c.from_user.id))
+
+
 @router.message(IS_OWNER, F.text == B_WIZ)
 async def wz_entry(m: Message, state: FSMContext):
     await close_sess(m.from_user.id)
