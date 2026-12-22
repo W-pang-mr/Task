@@ -1,475 +1,724 @@
-"""🧭 کشف بات: یه بات رو با یکی از اکانت‌ها استارت می‌زنه، چیزهای قابل‌انجام رو نشون می‌ده،
-هر چیزی که انتخاب کنی رو همون لحظه انجام می‌ده و آخرش از کارهات اسکریپت می‌سازه."""
 import asyncio
+import base64
 import json
+import os
+import random
 import re
-import time
+from urllib.parse import urljoin, urlparse
 
-from aiogram import F, Router
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from telethon import TelegramClient
+from telethon.errors import FloodWaitError, UserAlreadyParticipantError
+from telethon.sessions import StringSession
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest
 
 import db
-import worker
-from control_bot import B_WIZ, BACK, IS_OWNER, MENU_TEXTS, OWNER_MENU, kb
 
-router = Router()
-SESS: dict[int, "Sess"] = {}
-IDLE_SECONDS = 420  # بعد از ۷ دقیقه بی‌حرکتی نشست بسته می‌شه (رم)
-WZ_CANCEL = kb([[("❌ لغو", "wz:x", "danger")]])
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+# سرعت: چندتا اکانت هم‌زمان و فاصله‌ی تصادفی بین شروعشون (ثانیه)
+CONCURRENCY = int(os.getenv("CONCURRENCY", "3"))
+MIN_DELAY = float(os.getenv("MIN_DELAY", "5"))
+MAX_DELAY = float(os.getenv("MAX_DELAY", "20"))
+LINK = re.compile(r"(?:https?://)?(?:t|telegram)\.me/(\+|joinchat/)?([A-Za-z0-9_-]+)")
+USERNAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")
+SKIP_NAMES = {"share", "addstickers", "addemoji", "addtheme", "setlanguage", "proxy",
+              "socks", "c", "addlist", "boost", "giftcode", "invoice", "login", "iv", "m"}
+ALLOWED = {"start", "send", "wait", "join_channels", "click_button", "open_webapp", "webapp_http", "join"}
 
-# همه‌ی چیزهای کلیک‌شدنی صفحه‌ی مینی‌اپ
-SCAN_JS = r"""() => {
-  const out = [], seen = new Set();
-  const vis = e => {
-    const r = e.getBoundingClientRect(), s = getComputedStyle(e);
-    return r.width > 10 && r.height > 10 && s.visibility !== 'hidden' && s.display !== 'none'
-      && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
-  };
-  document.querySelectorAll('*').forEach(e => {
-    if (out.length >= 40) return;
-    const tag = e.tagName.toLowerCase(), role = e.getAttribute('role');
-    const clickable = ['button', 'a', 'summary'].includes(tag) || role === 'button' || role === 'tab'
-      || e.onclick || getComputedStyle(e).cursor === 'pointer';
-    if (!clickable || !vis(e)) return;
-    const t = (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 40);
-    if (!t || seen.has(t)) return;
-    seen.add(t);
-    out.push({t, href: e.href || ''});
-  });
-  return out;
+
+class SessionDead(Exception):
+    pass
+
+
+# ---------- تعریف بات‌ها ----------
+def validate(d) -> str | None:
+    """None یعنی معتبره؛ وگرنه متن خطا برمی‌گردونه."""
+    if not isinstance(d, dict):
+        return "اسکریپت باید یه آبجکت JSON باشه."
+    for k in ("bot", "steps"):
+        if not d.get(k):
+            return f"فیلد «{k}» نیست."
+    proof = str(d.get("multi_account_proof", "")).strip()
+    if not proof or proof.upper().startswith("PUT_"):
+        return "فیلد multi_account_proof خالیه. لینک قانونی که چندحسابی رو مجاز کرده باید باشه."
+    if not isinstance(d["steps"], list):
+        return "steps باید لیست باشه."
+    for s in d["steps"]:
+        if not isinstance(s, dict) or s.get("do") not in ALLOWED:
+            return f"مرحله نامعتبر: {s}"
+        if s["do"] == "wait" and not (isinstance(s.get("sec"), list) and len(s["sec"]) == 2):
+            return "مرحله wait باید sec:[کمترین, بیشترین] داشته باشه."
+        if s["do"] in ("click_button", "send") and not s.get("text"):
+            return f"مرحله {s['do']} باید text داشته باشه."
+        if s["do"] in ("open_webapp", "webapp_http") and not (s.get("app") or s.get("button") or s.get("menu")):
+            return f"مرحله {s['do']} باید یکی از app یا button یا menu رو داشته باشه."
+        if s["do"] == "join" and not (isinstance(s.get("targets"), list) and s["targets"]):
+            return "مرحله join باید لیست targets داشته باشه (یوزرنیم یا لینک کانال‌ها)."
+        if s["do"] == "webapp_http" and not s.get("discover") and not (isinstance(s.get("requests"), list) and s["requests"]):
+            return "مرحله webapp_http باید لیست requests داشته باشه."
+    return None
+
+
+def bot_key(d: dict) -> str:
+    return d["bot"].strip().lstrip("@").lower()
+
+
+def extract_ref(ref: str) -> str:
+    ref = ref.strip()
+    return ref.split("start=")[-1] if "start=" in ref else ref
+
+
+async def get_bot(key: str):
+    row = await db.pool.fetchrow("SELECT data FROM bot_defs WHERE key=$1", key)
+    return json.loads(row["data"]) if row else None
+
+
+def parse_ref(text: str, bot: str) -> str | None:
+    """لینک کامل یا فقط پارامتر start/startapp رو می‌گیره؛ نامعتبر = None."""
+    text = text.strip()
+    m = re.search(r"(?:^|[?&])(?:start|startapp)=([^&#\s]+)", text)
+    if m:
+        if bot.lstrip("@").lower() not in text.lower():
+            return None
+        text = m.group(1)
+    return text if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text) else None
+
+
+def free_sql(daily: bool = False) -> str:
+    """اکانت‌های آزاد. حالت daily: هر اکانت هر ۲۴ ساعت دوباره آزاد می‌شه."""
+    win = "AND t.created_at > now() - interval '24 hours'" if daily else ""
+    return (
+        "FROM accounts a WHERE a.status='active' AND NOT EXISTS ("
+        "SELECT 1 FROM tasks t WHERE t.account_id=a.id AND t.bot_key=$1 "
+        f"AND t.status IN ('done','running') {win})"
+    )
+
+
+async def free_count(key: str) -> int:
+    bd = await get_bot(key)
+    return await db.pool.fetchval("SELECT count(*) " + free_sql(bool(bd and bd.get("daily"))), key)
+
+
+# ---------- کلاینت و مرحله‌ها ----------
+def parse_proxy(url):
+    if not url:
+        return None
+    u = urlparse(url)
+    return (u.scheme, u.hostname, u.port, True, u.username, u.password)
+
+
+def make_client(session: str, proxy: str | None) -> TelegramClient:
+    return TelegramClient(StringSession(session), API_ID, API_HASH, proxy=parse_proxy(proxy))
+
+
+def _flat_buttons(msg):
+    return [b for row in (msg.buttons or []) for b in row]
+
+
+async def last_msg(client, bot, timeout: int = 16):
+    """آخرین پیامی که خود بات فرستاده (پیام‌های خودمون حساب نمی‌شن)."""
+    end = asyncio.get_event_loop().time() + timeout
+    while True:
+        for m in await client.get_messages(bot, limit=5):
+            if not m.out:
+                return m
+        if asyncio.get_event_loop().time() >= end:
+            return None
+        await asyncio.sleep(2)
+
+
+async def find_button(client, bot, want: str, timeout: int = 20):
+    """دکمه‌ای که متنش want رو داره بین پیام‌های اخیر بات پیدا می‌کنه.
+    موفق: (پیام, دکمه) | ناموفق: (None, لیست متن دکمه‌هایی که دیده)"""
+    end = asyncio.get_event_loop().time() + timeout
+    while True:
+        seen = []
+        for m in await client.get_messages(bot, limit=8):
+            if m.out:
+                continue
+            for b in _flat_buttons(m):
+                seen.append(b.text)
+                if want in b.text:
+                    return m, b
+        if asyncio.get_event_loop().time() >= end:
+            return None, seen
+        await asyncio.sleep(2)
+
+
+async def join_from_message(client, msg) -> list[str]:
+    """جوین کانال‌ها؛ لینک نامعتبر رد می‌شه و توی notes میاد."""
+    notes = []
+    urls = set()
+    for row in msg.buttons or []:
+        for b in row:
+            if b.url:
+                urls.add(b.url)
+    for ent, txt in msg.get_entities_text():
+        urls.add(getattr(ent, "url", None) or txt)
+
+    for url in urls:
+        if "start=" in url:
+            continue
+        m = LINK.search(url)
+        if not m:
+            continue
+        invite, name = m.group(1), m.group(2)
+        if not invite:
+            low = name.lower()
+            if low in SKIP_NAMES or low.endswith("bot"):
+                continue
+            if not USERNAME.fullmatch(name):
+                notes.append(f"رد شد: {name}")
+                continue
+        try:
+            if invite:
+                await client(ImportChatInviteRequest(name))
+            else:
+                await client(JoinChannelRequest(name))
+        except UserAlreadyParticipantError:
+            pass
+        except FloodWaitError:
+            raise
+        except Exception as e:
+            notes.append(f"{name}: {type(e).__name__}")
+        await asyncio.sleep(random.uniform(3, 8))
+    return notes
+
+
+# ---------- مینی‌اپ ----------
+WEB_SEM = asyncio.Semaphore(1)  # هر بار فقط یه مرورگر (رم)
+MOBILE_UA = (
+    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+)
+
+
+async def webview_url(client, bot, step, ref) -> str:
+    """از طرف اکانت، لینک مینی‌اپ (با اطلاعات لاگین) رو از تلگرام می‌گیره."""
+    from telethon import utils
+    from telethon.tl.functions.messages import (
+        RequestAppWebViewRequest,
+        RequestSimpleWebViewRequest,
+        RequestWebViewRequest,
+    )
+    from telethon.tl.functions.users import GetFullUserRequest
+    from telethon.tl.types import InputBotAppShortName
+
+    peer = await client.get_input_entity(bot)
+    user = utils.get_input_user(peer)
+    param = step.get("start_param", "{ref}").format(ref=ref)
+
+    if step.get("app"):  # لینک مستقیم t.me/bot/app?startapp=...
+        res = await client(RequestAppWebViewRequest(
+            peer=peer, app=InputBotAppShortName(bot_id=user, short_name=step["app"]),
+            platform="android", write_allowed=True, start_param=param,
+        ))
+        return res.url
+
+    seen = []
+    if step.get("button"):  # دکمه‌ی وب‌اپ توی پیام‌های بات
+        msg, btn = await find_button(client, bot, step["button"])
+        if msg and getattr(btn.button, "url", None):
+            raw = btn.button
+            if type(raw).__name__ == "KeyboardButtonSimpleWebView":
+                res = await client(RequestSimpleWebViewRequest(bot=user, platform="android", url=raw.url))
+            else:
+                extra = {"start_param": param} if "start_param" in step else {}
+                res = await client(RequestWebViewRequest(
+                    peer=peer, bot=user, platform="android", url=raw.url, **extra,
+                ))
+            return res.url
+        seen = btn if not msg else []
+        # پیدا نشد: دکمه‌ی منوی خود بات رو امتحان می‌کنیم
+
+    full = await client(GetFullUserRequest(user))
+    mb = getattr(full.full_user.bot_info, "menu_button", None)
+    url = getattr(mb, "url", None)
+    if not url:
+        raise RuntimeError(f"دکمه‌ی وب‌اپ و منوی بات پیدا نشد. دکمه‌های دیده‌شده: {seen}")
+    res = await client(RequestWebViewRequest(
+        peer=peer, bot=user, platform="android", from_bot_menu=True, url=url, start_param=param,
+    ))
+    return res.url
+
+
+def pw_proxy(proxy):
+    if not proxy:
+        return None
+    u = urlparse(proxy)
+    p = {"server": f"{u.scheme}://{u.hostname}:{u.port}"}
+    if u.username:
+        p["username"], p["password"] = u.username, u.password
+    return p
+
+
+async def page_text(page) -> str:
+    try:
+        txt = await page.inner_text("body")
+    except Exception:
+        return ""
+    return " | ".join(l.strip() for l in txt.splitlines() if l.strip())[:700]
+
+
+DIRS = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
+
+
+async def body_text(page) -> str:
+    try:
+        return await page.inner_text("body")
+    except Exception:
+        return ""
+
+
+async def touch_swipe(cdp, x, y, dx, dy, steps=6):
+    """کشیدن انگشت روی صفحه (برای بازی‌هایی که با سوایپ کنترل می‌شن)."""
+    send = lambda t, pts: cdp.send("Input.dispatchTouchEvent", {"type": t, "touchPoints": pts})
+    await send("touchStart", [{"x": x, "y": y}])
+    for i in range(1, steps + 1):
+        await send("touchMove", [{"x": x + dx * i / steps, "y": y + dy * i / steps}])
+        await asyncio.sleep(0.01)
+    await send("touchEnd", [])
+
+
+def _rng(v, default):
+    if v is None:
+        return default
+    return (v, v) if isinstance(v, (int, float)) else tuple(v)
+
+
+SCROLL_JS = """(dy) => {
+  const main = document.scrollingElement;
+  const els = [...document.querySelectorAll('*')].filter(e => e.scrollHeight > e.clientHeight + 40
+    && /(auto|scroll)/.test(getComputedStyle(e).overflowY));
+  els.sort((a, b) => b.clientHeight * b.clientWidth - a.clientHeight * a.clientWidth);
+  for (const e of [...els, main]) { const y = e.scrollTop; e.scrollBy(0, dy); if (e.scrollTop !== y) return; }
 }"""
 
 
-class Wz(StatesGroup):
-    bot = State()
-    proof = State()
+async def settle(page):
+    try:
+        await page.wait_for_load_state("networkidle", timeout=4000)
+    except Exception:
+        pass
 
 
-class Sess:
-    def __init__(self, uid, tgbot, bot, mode, client, row):
-        self.uid, self.tgbot, self.bot, self.mode = uid, tgbot, bot, mode
-        self.client, self.row = client, row
-        self.pw = self.browser = self.ctx = self.page = self.task = None
-        self.holds_sem = False
-        self.in_app = False
-        self.busy = False
-        self.items: list[dict] = []
-        self.chat_steps: list[dict] = []   # کارهای داخل چت بات (کلیک دکمه، جوین)
-        self.app_joins: list[str] = []     # جوین‌هایی که توی مینی‌اپ پیدا شد
-        self.actions: list[dict] = []      # کلیک‌های داخل مینی‌اپ
-        self.webapp: dict | None = None    # {"button": متن} یا {"menu": True}
-        self.popups: list[str] = []        # لینک تلگرامی که با کلیک باز شد
-        self.opt = "ref"
-        self.last = time.time()
-
-    @property
-    def count(self) -> int:
-        return (len(self.chat_steps) + len(self.app_joins)
-                + sum(1 for a in self.actions if "click" in a) + (1 if self.webapp else 0))
-
-
-# ---------- مدیریت نشست ----------
-async def close_sess(uid: int):
-    s = SESS.pop(uid, None)
-    if not s:
+async def smart_click(page, text, xy=None):
+    """اول با متن (توی همه‌ی فریم‌ها)، اگه نشد با مختصات."""
+    try:
+        await page.get_by_text(text).first.wait_for(timeout=7000)
+    except Exception:
+        pass
+    for exact in (True, False):
+        for frame in page.frames:
+            try:
+                loc = frame.get_by_text(text, exact=exact).first
+                if await loc.count():
+                    await loc.click(timeout=4000)
+                    return
+            except Exception:
+                pass
+    if xy:
+        await page.touchscreen.tap(*xy)
         return
-    if s.task and s.task is not asyncio.current_task():
-        s.task.cancel()
-    for closer in (
-        (s.browser.close() if s.browser else None),
-        (s.pw.stop() if s.pw else None),
-        s.client.disconnect(),
-    ):
-        if closer:
-            try:
-                await closer
-            except Exception:
-                pass
-    if s.holds_sem:
-        worker.WEB_SEM.release()
+    raise RuntimeError(f"توی مینی‌اپ پیدا نشد: {text}")
 
 
-async def watchdog(uid: int):
-    while True:
-        await asyncio.sleep(30)
-        s = SESS.get(uid)
-        if not s:
-            return
-        if time.time() - s.last > IDLE_SECONDS:
-            tg = s.tgbot
-            await close_sess(uid)
-            try:
-                await tg.send_message(uid, "⌛️ نشست کشف چون بی‌حرکت بود بسته شد 🔒")
-            except Exception:
-                pass
-            return
-
-
-async def open_session(uid, tgbot, bot_name, mode) -> Sess:
-    row = await db.pool.fetchrow("SELECT * FROM accounts WHERE status='active' ORDER BY id LIMIT 1")
-    if not row:
-        raise RuntimeError("اکانت فعالی نداری؛ اول یه اکانت اضافه کن ➕")
-    client = worker.make_client(db.dec(row["session"]), row["proxy"])
-    await client.connect()
-    if not await client.is_user_authorized():
-        await client.disconnect()
-        raise RuntimeError("سشن اکانت مرده")
-    s = Sess(uid, tgbot, bot_name, mode, client, row)
-    SESS[uid] = s
-    s.task = asyncio.create_task(watchdog(uid))
-    await client.send_message(bot_name, "/start")
-    await asyncio.sleep(5)
-    return s
-
-
-# ---------- اسکن ----------
-def chan_target(url: str) -> str | None:
-    """از لینک تلگرامی، هدف جوین رو درمیاره (یوزرنیم یا لینک دعوت). بات/لینک نامعتبر = None."""
-    if not url or "start=" in url:
-        return None
-    m = worker.LINK.search(url)
-    if not m:
-        return None
-    invite, name = m.group(1), m.group(2)
-    if invite:
-        return url
-    low = name.lower()
-    if low in worker.SKIP_NAMES or low.endswith("bot") or not worker.USERNAME.fullmatch(name):
-        return None
-    return name
-
-
-async def scan_chat(s: Sess) -> list[dict]:
-    items, seen = [], set()
-
-    def add(it):
-        key = (it["k"], it["t"])
-        if key not in seen:
-            seen.add(key)
-            items.append(it)
-
-    msgs = [m for m in await s.client.get_messages(s.bot, limit=6) if not m.out][:3]
-    for m in msgs:
-        for b in worker._flat_buttons(m):
-            raw, url = b.button, getattr(b.button, "url", None)
-            if type(raw).__name__ in ("KeyboardButtonWebView", "KeyboardButtonSimpleWebView"):
-                add({"k": "webapp", "t": b.text})
-            elif url:
-                tgt = chan_target(url)
-                if tgt:
-                    add({"k": "join", "t": tgt, "label": b.text})
-            else:
-                add({"k": "click", "t": b.text})
-        for ent, txt in m.get_entities_text():
-            tgt = chan_target(getattr(ent, "url", None) or txt)
-            if tgt:
-                add({"k": "join", "t": tgt})
-    if s.mode == "app":
+async def run_actions(page, cdp, actions, notes):
+    for act in actions:
+        pause = (1, 3)
         try:
-            from telethon import utils
-            from telethon.tl.functions.users import GetFullUserRequest
-
-            user = utils.get_input_user(await s.client.get_input_entity(s.bot))
-            full = await s.client(GetFullUserRequest(user))
-            mb = getattr(full.full_user.bot_info, "menu_button", None)
-            if getattr(mb, "url", None):
-                add({"k": "webapp", "t": "منوی بات", "menu": True})
+            if "click" in act:
+                await smart_click(page, act["click"], act.get("xy"))
+                await settle(page)
+            elif "tap" in act:
+                await page.touchscreen.tap(*act["tap"])
+                pause = (0.2, 0.4)
+            elif "key" in act:
+                await page.keyboard.press(act["key"])
+                pause = (0.05, 0.15)
+            elif "type" in act:
+                await page.keyboard.type(act["type"], delay=80)
+            elif "swipe" in act:
+                dx, dy = DIRS[act["swipe"]]
+                d = act.get("dist", 150)
+                await touch_swipe(cdp, 195, 420, dx * d, dy * d)
+                pause = (0.05, 0.15)
+            elif "scroll" in act:
+                await page.evaluate(SCROLL_JS, act["scroll"])
+                pause = (0.5, 1)
+            elif "back" in act or "main_button" in act:  # دکمه‌های خود تلگرام
+                ev = "back_button_pressed" if "back" in act else "main_button_pressed"
+                await page.evaluate("e => window.Telegram?.WebView?.receiveEvent(e)", ev)
+                await settle(page)
+            elif "wait" in act:
+                await asyncio.sleep(random.uniform(*_rng(act["wait"], (1, 1))))
+                continue
+            elif "repeat" in act:
+                for _ in range(int(act["repeat"])):
+                    await run_actions(page, cdp, act["actions"], notes)
+                pause = (0.05, 0.15)
+            elif "repeat_until" in act:
+                for _ in range(int(act.get("max", 30))):
+                    if act["repeat_until"] in await body_text(page):
+                        break
+                    await run_actions(page, cdp, act["actions"], notes)
+            elif act.get("dump"):
+                notes.append("📄 " + await page_text(page))
         except Exception:
-            pass
-        items.sort(key=lambda i: i["k"] != "webapp")
-    else:
-        items = [i for i in items if i["k"] != "webapp"]
-    return items
+            if not act.get("optional"):
+                raise
+        await asyncio.sleep(random.uniform(*_rng(act.get("pause"), pause)))
 
 
-async def scan_app(s: Sess) -> list[dict]:
-    items, seen = [], set()
-    for el in await s.page.evaluate(SCAN_JS):
-        tgt = chan_target(el.get("href", ""))
-        it = {"k": "join", "t": tgt, "label": el["t"]} if tgt else {"k": "click", "t": el["t"]}
-        if (it["k"], it["t"]) not in seen:
-            seen.add((it["k"], it["t"]))
-            items.append(it)
-    for url in s.popups:
-        tgt = chan_target(url)
-        if tgt and ("join", tgt) not in seen:
-            seen.add(("join", tgt))
-            items.append({"k": "join", "t": tgt, "label": f"لینک پیداشده: {tgt}"})
-    return items
-
-
-async def scan(s: Sess) -> list[dict]:
-    return (await (scan_app(s) if s.in_app else scan_chat(s)))[:30]
-
-
-# ---------- انجام کار ----------
-async def on_popup(s: Sess, p):
-    """وقتی مینی‌اپ لینک تلگرامی (مثلا کانال) باز کنه، لینکش رو ثبت می‌کنیم."""
-    try:
-        await p.wait_for_load_state("commit", timeout=8000)
-    except Exception:
-        pass
-    url = p.url or ""
-    if "t.me" in url or "telegram.me" in url:
-        s.popups.append(url)
-    try:
-        await p.close()
-    except Exception:
-        pass
-
-
-async def open_app(s: Sess, it: dict):
+async def browse(url: str, proxy, step) -> list[str]:
+    """مینی‌اپ رو توی Chromium بدون صفحه باز می‌کنه و کارهای تعریف‌شده رو انجام می‌ده."""
     try:
         from playwright.async_api import async_playwright
     except ImportError:
         raise RuntimeError("Playwright نصب نیست (باید با Dockerfile دیپلوی بشه)")
-    step = {"menu": True} if it.get("menu") else {"button": it["t"]}
-    url = await worker.webview_url(s.client, s.bot, step, "")
-    await worker.WEB_SEM.acquire()
-    s.holds_sem = True
-    s.pw = await async_playwright().start()
-    s.browser = await s.pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
-    s.ctx = await s.browser.new_context(
-        user_agent=worker.MOBILE_UA, viewport={"width": 390, "height": 844},
-        is_mobile=True, has_touch=True, proxy=worker.pw_proxy(s.row["proxy"]),
-    )
-    s.page = await s.ctx.new_page()
-    s.ctx.on("page", lambda p: asyncio.create_task(on_popup(s, p)))
-    await s.page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    await asyncio.sleep(8)
-    s.in_app = True
-    s.webapp = step
-    return []
+    notes = []
+    async with WEB_SEM:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                ctx = await browser.new_context(
+                    user_agent=MOBILE_UA, viewport={"width": 390, "height": 844},
+                    is_mobile=True, has_touch=True, proxy=pw_proxy(proxy),
+                )
+                page = await ctx.new_page()
+                cdp = await ctx.new_cdp_session(page)
+                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                lo, hi = step.get("wait", [8, 15])
+                await asyncio.sleep(random.uniform(lo, hi))
+                await run_actions(page, cdp, step.get("actions", []), notes)
+                if step.get("dump"):
+                    notes.append("📄 " + await page_text(page))
+            finally:
+                await browser.close()
+    return notes
 
 
-async def app_click(s: Sess, text: str):
+def _sub(x, repl: dict):
+    """جایگزینی {init_data}، {init_data_b64} و {ref} توی رشته‌ها، دیکشنری‌ها و لیست‌ها."""
+    if isinstance(x, str):
+        for k, v in repl.items():
+            x = x.replace("{" + k + "}", v)
+        return x
+    if isinstance(x, dict):
+        return {k: _sub(v, repl) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_sub(v, repl) for v in x]
+    return x
+
+
+JUNK = ("w3.org", "reactjs.org", "github.com", "telegram.org", "google", "gstatic", "mozilla", "npmjs",
+        "facebook.com", "twitter.com", "youtube.com", "schema.org", "apple.com", "microsoft.com",
+        "creativecommons", "sentry", "cloudflare", "fb.me")
+KEYS = ("api", "case", "open", "free", "auth", "login", "user", "spin", "bonus", "daily", "claim",
+        "gift", "init", "session", "token")
+
+
+MEDIA = re.compile(r"\.(webp|png|jpe?g|gif|svg|tgs|woff2?|ttf|mp4|webm|css|ico|lottie)(\?|$)", re.I)
+
+
+async def discover_api(url: str, px, find=None, quiet: bool = False) -> list[str]:
+    """صفحه و فایل‌های JS مینی‌اپ رو می‌خونه؛ آدرس‌های API و (با find) تکه‌کدهای اطراف کلمه‌ها رو برمی‌گردونه."""
+    import aiohttp
+
+    base = url.split("#")[0]
+    found: dict[str, None] = {}
+    bundles: dict[str, str] = {}
+    async with aiohttp.ClientSession(headers={"User-Agent": MOBILE_UA}) as s:
+        async def get(u):
+            async with s.get(u, proxy=px, timeout=aiohttp.ClientTimeout(total=30)) as r:
+                return r.status, await r.text(errors="ignore")
+
+        st, html = await get(base)
+        notes = [f"بررسی صفحه {urlparse(base).netloc} (کد {st})"]
+        queue = list(dict.fromkeys(re.findall(r'(?:src|href)=["\']([^"\']+\.js[^"\']*)["\']', html)))
+        done = set()
+        while queue and len(done) < 40:
+            u = urljoin(base, queue.pop(0))
+            if u in done:
+                continue
+            done.add(u)
+            try:
+                _, js = await get(u)
+            except Exception:
+                continue
+            bundles[u.rsplit("/", 1)[-1][:28]] = js
+            for m in re.findall(r'https?://[\w.\-]+(?::\d+)?(?:/[\w\-./{}$%]*)?', js):
+                if not MEDIA.search(m) and not any(j in m for j in JUNK):
+                    found[m] = None
+            for m in re.findall(r'["\'`](/[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-{}$.]+){0,5})["\'`]', js):
+                if not MEDIA.search(m) and len(m) > 4:
+                    found[m] = None
+            for ref in re.findall(r'static/chunks/[\w\-./%]+\.js', js):
+                queue.append("/_next/" + ref)
+    if not quiet:
+        notes.append(f"{len(bundles)} فایل JS بررسی شد")
+        hits = [i for i in found if any(k in i.lower() for k in KEYS)]
+        notes.append("مسیرها: " + " | ".join(hits)[:2200])
+    for kw in find or []:
+        n = 0
+        for js in bundles.values():
+            i = js.find(kw)
+            while i != -1 and n < 4:
+                notes.append(f"کلمه {kw}: " + " ".join(js[max(0, i - 90): i + 150].split()))
+                n += 1
+                i = js.find(kw, i + 250)
+            if n >= 4:
+                break
+        if n == 0:
+            notes.append(f"کلمه {kw}: پیدا نشد")
+    return notes
+
+
+def _extract_balance_fa(data: dict) -> str | None:
+    """تلاش برای پیدا کردن موجودی از جواب JSON به زبان ساده."""
+    if not isinstance(data, dict):
+        return None
+    for src in (data, data.get("user"), data.get("state"), data.get("profile")):
+        if not isinstance(src, dict):
+            continue
+        for key in ("balance", "gram", "grams", "coins", "amount", "total"):
+            if key in src and src[key] is not None:
+                return f"{src[key]}"
+    return None
+
+
+def _format_http_fa(method: str, path: str, status: int, text: str, limit: int) -> str:
+    action_fa = "کلایم" if ("collect" in path or "claim" in path) else "بررسی وضعیت/موجودی"
+    parsed = None
     try:
-        await s.page.get_by_text(text, exact=True).first.click(timeout=6000)
+        parsed = json.loads(text)
     except Exception:
-        await s.page.get_by_text(text).first.click(timeout=6000)
+        parsed = None
+
+    if status == 404:
+        return f"آدرس {action_fa} پیدا نشد (404)"
+    if status in (401, 403):
+        return f"احراز هویت {action_fa} رد شد ({status})"
+    if status >= 500:
+        return f"سرور {action_fa} خطا داد ({status})"
+
+    if isinstance(parsed, dict):
+        if parsed.get("ok") is False:
+            err = parsed.get("error") or parsed.get("message") or "ناموفق"
+            return f"{action_fa} انجام نشد: {err}"
+        got = parsed.get("got")
+        bal = _extract_balance_fa(parsed)
+        parts = []
+        if isinstance(got, dict) and "amount" in got:
+            parts.append(f"برداشت: {got['amount']}")
+        elif parsed.get("ok") is True:
+            parts.append(f"{action_fa} موفق")
+        if bal is not None:
+            parts.append(f"موجودی: {bal}")
+        if parts:
+            return " | ".join(parts)
+
+    line = f"{action_fa} ({status})"
+    if limit and text:
+        clean = " ".join(text[:limit].split())
+        if "<html" not in clean.lower():
+            line += f": {clean}"
+    return line
 
 
-async def do_item(s: Sess, it: dict) -> list[str]:
-    k = it["k"]
-    if k == "webapp":
-        return await open_app(s, it)
-    if k == "join":
-        notes = await worker.join_targets(s.client, [it["t"]])
-        if s.in_app:
-            if it["t"] not in s.app_joins:
-                s.app_joins.append(it["t"])
-            s.popups = [u for u in s.popups if chan_target(u) != it["t"]]
-        else:
-            s.chat_steps.append({"do": "join", "targets": [it["t"]], "label": "جوین " + it["t"][:30]})
+async def webapp_http(url: str, proxy, step, ref) -> list[str]:
+    """بدون مرورگر: initData رو از لینک مینی‌اپ درمیاره و درخواست‌های API رو می‌فرسته."""
+    import aiohttp
+    from urllib.parse import parse_qs
+
+    px = proxy if proxy and proxy.startswith("http") else None
+    notes = []
+    if proxy and not px:
+        notes.append("پروکسی socks برای HTTP استفاده نشد")
+    if step.get("discover"):
+        notes += await discover_api(url, px, step.get("find"), bool(step.get("quiet")))
+    if not step.get("requests"):
         return notes
-    if s.in_app:
-        await app_click(s, it["t"])
-        s.actions += [{"click": it["t"]}, {"wait": 2}]
-        await asyncio.sleep(2.5)
-        return []
-    msg, btn = await worker.find_button(s.client, s.bot, it["t"], timeout=6)
-    if not msg:
-        raise RuntimeError("دکمه پیدا نشد")
-    try:
-        await btn.click()
-    except Exception as e:
-        if "Timeout" not in type(e).__name__:
-            raise
-    s.chat_steps.append({"do": "click_button", "text": it["t"]})
-    await asyncio.sleep(3)
-    return []
+
+    init = (parse_qs(urlparse(url).fragment).get("tgWebAppData") or [""])[0]
+    if not init:
+        raise RuntimeError("اطلاعات ورود مینی‌اپ پیدا نشد")
+    init_b64 = base64.b64encode(init.encode("utf-8")).decode("ascii")
+    repl = {"init_data": init, "init_data_b64": init_b64, "ref": ref}
+
+    async with aiohttp.ClientSession(headers={"User-Agent": MOBILE_UA}) as s:
+        for r in step["requests"]:
+            r = _sub(r, repl)
+            method = r.get("method", "GET").upper()
+            headers = {**_sub(step.get("headers") or {}, repl), **(r.get("headers") or {})}
+            async with s.request(
+                method, r["url"], headers=headers, json=r.get("json"),
+                params=r.get("params"), proxy=px, timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                path = urlparse(r["url"]).path
+                text = await resp.text()
+                show = r.get("show")
+                limit = 300 if show is True else int(show or 0)
+                line = _format_http_fa(method, path, resp.status, text, limit)
+                if resp.status >= 400 and not r.get("allow_error"):
+                    raise RuntimeError(line)
+                notes.append(line)
+                if resp.status < 400:
+                    for name, dotted in (r.get("save") or {}).items():
+                        try:
+                            v = json.loads(text)
+                            for part in dotted.split("."):
+                                v = v[int(part)] if isinstance(v, list) else v[part]
+                            repl[name] = str(v)
+                        except Exception:
+                            pass
+            await asyncio.sleep(random.uniform(1, 3))
+    return notes
 
 
-def build_script(s: Sess, opt: str, proof: str) -> dict:
-    start = {"do": "start", "label": "استارت"}
-    if opt != "ref":
-        start["param"] = ""
-    steps = [start, {"do": "wait", "sec": [4, 6]}]
-    for st in s.chat_steps:
-        steps += [st, {"do": "wait", "sec": [3, 5]}]
-    if s.app_joins:
-        steps += [{"do": "join", "targets": list(s.app_joins), "label": "جوین کانال‌های مینی‌اپ"},
-                  {"do": "wait", "sec": [3, 5]}]
-    if s.webapp:
-        w = {"do": "open_webapp", **s.webapp, "label": "مینی‌اپ", "wait": [8, 12], "actions": list(s.actions)}
-        if opt == "ref":
-            w["start_param"] = "{ref}"
-        steps.append(w)
-    d = {"bot": "@" + s.bot, "notify_steps": True, "multi_account_proof": proof, "steps": steps}
-    if opt != "ref":
-        d["no_ref"] = True
-    if opt == "daily":
-        d["daily"] = True
-    return d
-
-
-# ---------- نمایش ----------
-def keyboard(s: Sess):
-    rows, row = [], []
-    for i, it in enumerate(s.items):
-        emoji = {"click": "🖱", "join": "📢", "webapp": "🌐"}[it["k"]]
-        row.append(((emoji + " " + (it.get("label") or it["t"]))[:32], f"wz:i:{i}"))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([("💾 ذخیره", "wz:save", "success"), ("🔄 اسکن", "wz:rescan", "primary")])
-    rows.append([("❌ لغو", "wz:x", "danger")])
-    return kb(rows)
-
-
-async def show(msg: Message, s: Sess, note: str = ""):
-    s.items = await scan(s)
-    if s.in_app:
-        where, ctxt = "🌐 داخل مینی‌اپ", await worker.page_text(s.page)
-    else:
-        last = await worker.last_msg(s.client, s.bot, timeout=3)
-        where, ctxt = "💬 چت بات", ((last.raw_text or "") if last else "")
-    text = f"🧭 {where} | کارهای ثبت‌شده: {s.count}\n"
-    if note:
-        text += note + "\n"
-    if ctxt:
-        text += f"\n📄 {ctxt[:350]}\n"
-    text += ("\nیکی رو انتخاب کن تا همین الان انجامش بدم 👇" if s.items
-             else "\n😶 چیزی پیدا نشد. 🔄 اسکن بزن یا 💾 ذخیره کن.")
-    await msg.answer(text, reply_markup=keyboard(s))
-
-
-# ---------- هندلرها ----------
-@router.message(IS_OWNER, F.text == B_WIZ)
-async def wz_entry(m: Message, state: FSMContext):
-    await close_sess(m.from_user.id)
-    await state.clear()
-    await state.set_state(Wz.bot)
-    await m.answer("🧭 یوزرنیم بات رو بفرست (مثلا @SomeBot) 👇", reply_markup=WZ_CANCEL)
-
-
-@router.message(IS_OWNER, Wz.bot, ~F.text.in_(MENU_TEXTS))
-async def wz_bot(m: Message, state: FSMContext):
-    name = (m.text or "").strip().lstrip("@")
-    if not re.fullmatch(r"[A-Za-z0-9_]{4,32}", name):
-        return await m.answer("🤨 یوزرنیم درست نیست! مثلا @SomeBot", reply_markup=WZ_CANCEL)
-    await state.update_data(bot=name)
-    await m.answer(
-        "🎛 این بات مینی‌اپ داره؟",
-        reply_markup=kb([[("📱 با مینی‌اپ", "wz:mode:app", "success"), ("💬 بدون مینی‌اپ", "wz:mode:chat", "primary")],
-                         [("❌ لغو", "wz:x", "danger")]]),
-    )
-
-
-@router.callback_query(IS_OWNER, F.data.startswith("wz:mode:"))
-async def wz_mode(c: CallbackQuery, state: FSMContext):
-    name = (await state.get_data()).get("bot")
-    await c.answer()
-    if not name:
-        return await c.message.answer("⌛️ نشست گم شد، از 🧭 دوباره شروع کن", reply_markup=BACK)
-    await state.clear()
-    await c.message.answer("⏳ دارم با یکی از اکانتا استارت می‌زنم و شناسایی می‌کنم... 🔍")
-    try:
-        s = await open_session(c.from_user.id, c.bot, name, c.data.split(":")[2])
-        await show(c.message, s)
-    except Exception as e:
-        await close_sess(c.from_user.id)
-        await c.message.answer(f"💥 نشد: {e}", reply_markup=BACK)
-
-
-@router.callback_query(IS_OWNER, F.data.startswith("wz:i:"))
-async def wz_item(c: CallbackQuery):
-    s = SESS.get(c.from_user.id)
-    if not s:
-        return await c.answer("⌛️ نشست بسته شده، از 🧭 دوباره شروع کن", show_alert=True)
-    if s.busy:
-        return await c.answer("⏳ صبر کن، کار قبلی هنوز تموم نشده")
-    i = int(c.data.split(":")[2])
-    if i >= len(s.items):
-        return await c.answer("لیست عوض شده، 🔄 اسکن بزن", show_alert=True)
-    s.busy, s.last = True, time.time()
-    await c.answer("⏳ انجام می‌شه...")
-    try:
-        notes = await do_item(s, s.items[i])
-        await show(c.message, s, "✅ انجام شد" + (" | " + "; ".join(notes) if notes else ""))
-    except Exception as e:
-        await c.message.answer(f"💥 نشد: {e}")
+async def join_targets(client, targets) -> list[str]:
+    """جوین کانال/گروه‌هایی که اسمشون رو خودمون می‌دیم (@name یا لینک t.me)."""
+    notes = []
+    for t in targets:
+        t = str(t).strip()
+        m = LINK.search(t)
+        invite, name = (m.group(1), m.group(2)) if m else (None, t.lstrip("@"))
         try:
-            await show(c.message, s)
-        except Exception:
+            if invite:
+                await client(ImportChatInviteRequest(name))
+            else:
+                await client(JoinChannelRequest(name))
+        except UserAlreadyParticipantError:
             pass
-    finally:
-        s.busy = False
+        except FloodWaitError:
+            raise
+        except Exception as e:
+            notes.append(f"{name}: {type(e).__name__}")
+        await asyncio.sleep(random.uniform(3, 8))
+    return notes
 
 
-@router.callback_query(IS_OWNER, F.data == "wz:rescan")
-async def wz_rescan(c: CallbackQuery):
-    s = SESS.get(c.from_user.id)
-    if not s:
-        return await c.answer("⌛️ نشست بسته شده", show_alert=True)
-    s.last = time.time()
-    await c.answer("🔄")
+async def do_step(client, bot, step, ref, proxy=None):
+    act = step["do"]
+    if act == "start":
+        await client.send_message(bot, f"/start {step.get('param', '{ref}').format(ref=ref)}".strip())
+    elif act == "send":
+        await client.send_message(bot, step["text"].format(ref=ref))
+    elif act == "wait":
+        lo, hi = step["sec"]
+        await asyncio.sleep(random.uniform(lo, hi))
+    elif act == "join":
+        return await join_targets(client, step["targets"])
+    elif act == "join_channels":
+        msg = await last_msg(client, bot)
+        if msg:
+            return await join_from_message(client, msg)
+    elif act == "open_webapp":
+        url = await webview_url(client, bot, step, ref)
+        return await browse(url, proxy, step)
+    elif act == "webapp_http":
+        url = await webview_url(client, bot, step, ref)
+        return await webapp_http(url, proxy, step, ref)
+    elif act == "click_button":
+        msg, btn = await find_button(client, bot, step["text"])
+        if not msg:
+            raise RuntimeError(f"دکمه پیدا نشد: {step['text']} | دکمه‌های دیده‌شده: {btn}")
+        try:
+            await btn.click()
+        except Exception as e:
+            if "Timeout" not in type(e).__name__:
+                raise
+
+
+STEP_FA = {
+    "start": "▶️ استارت", "send": "💬 ارسال پیام", "join_channels": "📢 جوین کانال‌ها",
+    "click_button": "🖱 کلیک دکمه", "join": "📢 جوین کانال/چت", "open_webapp": "🌐 مینی‌اپ", "webapp_http": "🔌 درخواست API",
+}
+
+
+def describe(step) -> str:
+    return step.get("label") or STEP_FA.get(step["do"], step["do"])
+
+
+async def execute(row, bd, ref, progress=None):
+    client = make_client(db.dec(row["session"]), row["proxy"])
+    await client.connect()
     try:
-        await show(c.message, s)
-    except Exception as e:
-        await c.message.answer(f"💥 اسکن نشد: {e}")
+        if not await client.is_user_authorized():
+            raise SessionDead()
+        notes = []
+        for step in bd["steps"]:
+            notes += (await do_step(client, bd["bot"], step, ref, row["proxy"])) or []
+            if progress and step["do"] != "wait":
+                await progress(f"✔️ {describe(step)}")
+        return notes
+    finally:
+        await client.disconnect()
 
 
-@router.callback_query(IS_OWNER, F.data == "wz:save")
-async def wz_save(c: CallbackQuery):
-    s = SESS.get(c.from_user.id)
-    if not s:
-        return await c.answer("⌛️ نشست بسته شده", show_alert=True)
-    if s.count == 0:
-        return await c.answer("هنوز هیچ کاری انتخاب نکردی!", show_alert=True)
-    s.last = time.time()
-    await c.answer()
-    await c.message.answer(
-        "💾 این بات چه جوری اجرا بشه؟",
-        reply_markup=kb([[("🔗 با لینک رفرال", "wz:fin:ref", "success")],
-                         [("🚫 بدون رفرال", "wz:fin:noref", "primary"), ("📆 روزانه", "wz:fin:daily", "primary")]]),
-    )
+# ---------- اجرای سفارش ----------
+async def reserve(key: str, ref: str, count: int, daily: bool = False):
+    """اکانت‌های آزاد رو اتمیک رزرو می‌کنه تا سفارش‌های هم‌زمان یه اکانت رو نگیرن."""
+    async with db.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(7001)")
+            rows = await conn.fetch("SELECT a.* " + free_sql(daily) + " ORDER BY a.id LIMIT $2", key, count)
+            for r in rows:
+                await conn.execute(
+                    """INSERT INTO tasks(account_id, bot_key, ref, status)
+                       VALUES($1,$2,$3,'running')
+                       ON CONFLICT (account_id, bot_key, ref)
+                       DO UPDATE SET status='running', detail='', created_at=now()""",
+                    r["id"], key, ref,
+                )
+    return rows
 
 
-@router.callback_query(IS_OWNER, F.data.startswith("wz:fin:"))
-async def wz_fin(c: CallbackQuery, state: FSMContext):
-    s = SESS.get(c.from_user.id)
-    if not s:
-        return await c.answer("⌛️ نشست بسته شده", show_alert=True)
-    s.opt = c.data.split(":")[2]
-    await c.answer()
-    await state.set_state(Wz.proof)
-    await c.message.answer(
-        "📜 لینک یا توضیح مدرکی که نشون می‌ده این بات چندحسابی رو مجاز می‌دونه بفرست (اجباریه) 👇",
-        reply_markup=WZ_CANCEL,
-    )
+async def run_order(key: str, ref: str, count: int, notify):
+    """notify(متن_عمومی, متن_ادمین=None)"""
+    bd = await get_bot(key)
+    if not bd or validate(bd):
+        return await notify("😕 این بات گم شده یا رفته مرخصی!")
+    rows = await reserve(key, ref, count, bool(bd.get("daily")))
+    if not rows:
+        return await notify("😅 جا نیست! هیچ اکانت آزادی برای این بات نمونده 🚌")
+    total = len(rows)
+    if total < count:
+        await notify(f"⚡️ فقط {total} تا جا بود، همونا رو می‌فرستیم 🚀")
 
+    sem = asyncio.Semaphore(CONCURRENCY)
 
-@router.message(IS_OWNER, Wz.proof, ~F.text.in_(MENU_TEXTS))
-async def wz_proof(m: Message, state: FSMContext):
-    s = SESS.get(m.from_user.id)
-    if not s:
-        await state.clear()
-        return await m.answer("⌛️ نشست بسته شده", reply_markup=BACK)
-    proof = (m.text or "").strip()
-    d = build_script(s, s.opt, proof)
-    err = worker.validate(d)
-    if err:
-        return await m.answer(f"❌ {err}\nدوباره بفرست 🔁", reply_markup=WZ_CANCEL)
-    await db.pool.execute(
-        "INSERT INTO bot_defs(key, data) VALUES($1,$2) ON CONFLICT (key) DO UPDATE SET data=$2",
-        worker.bot_key(d), json.dumps(d, ensure_ascii=False),
-    )
-    await state.clear()
-    await close_sess(m.from_user.id)
-    await m.answer(f"🎉 اسکریپت {d['bot']} ساخته و ذخیره شد! 🤖🔥", reply_markup=OWNER_MENU)
-    text = json.dumps(d, ensure_ascii=False, indent=1)
-    if len(text) < 3500:
-        await m.answer(text)
+    async def job(i, row):
+        async with sem:
+            if i:
+                await asyncio.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
+            status, detail = "done", ""
+            try:
+                prog = None
+                if bd.get("notify_steps"):
+                    async def prog(t, _p=row["phone"]):
+                        await notify(None, f"📞 {_p}\n{t}")
+                notes = await execute(row, bd, ref, prog)
+                detail = "; ".join(notes)[:3000]
+            except SessionDead:
+                status, detail = "failed", "سشن مرده"
+                await db.pool.execute("UPDATE accounts SET status='dead' WHERE id=$1", row["id"])
+            except FloodWaitError as e:
+                status, detail = "failed", f"FloodWait {e.seconds}s"
+            except Exception as e:
+                status, detail = "failed", repr(e)[:300]
+            await db.pool.execute(
+                "UPDATE tasks SET status=$4, detail=$5, created_at=now() WHERE account_id=$1 AND bot_key=$2 AND ref=$3",
+                row["id"], key, ref, status, detail,
+            )
+            icon = "✅" if status == "done" else "❌"
+            await notify(
+                f"{icon} اکانت {i + 1} از {total} " + ("گل زد! 🎯⚽️" if status == "done" else "نشد، بیخیال 😅"),
+                f"{icon} {row['phone']} {detail}",
+            )
+            return status == "done"
 
-
-@router.callback_query(IS_OWNER, F.data == "wz:x")
-async def wz_cancel(c: CallbackQuery, state: FSMContext):
-    await close_sess(c.from_user.id)
-    await state.clear()
-    await c.answer("لغو شد")
-    await c.message.answer("🧭 کشف بات لغو شد.", reply_markup=OWNER_MENU)
+    results = await asyncio.gather(*(job(i, r) for i, r in enumerate(rows)), return_exceptions=True)
+    ok = sum(1 for r in results if r is True)
+    await notify(f"🏁 تمام شد! {ok} از {total} تا موفق " + ("🎉🔥 عالی بود!" if ok == total else "💪"))
