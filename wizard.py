@@ -22,6 +22,11 @@ WZ_CANCEL = kb([[("❌ لغو", "wz:x", "danger")]])
 # تلگرام جعلی: لینک‌هایی که مینی‌اپ باز می‌کنه و دکمه‌ی اصلی تلگرام رو ثبت می‌کنه
 BRIDGE_JS = r"""
 window.__wz = {links: [], main: null};
+const add = EventTarget.prototype.addEventListener;
+EventTarget.prototype.addEventListener = function (type, ...rest) {
+  if (this instanceof Element && /^(click|pointerdown|pointerup|touchstart|touchend|mousedown)$/.test(type)) this.__wzc = 1;
+  return add.call(this, type, ...rest);
+};
 window.TelegramWebviewProxy = {postEvent: (type, data) => {
   let d = {}; try { d = JSON.parse(data || '{}') || {}; } catch (e) {}
   if (type === 'web_app_open_tg_link') window.__wz.links.push('https://t.me' + d.path_full);
@@ -34,14 +39,20 @@ window.TelegramWebviewProxy = {postEvent: (type, data) => {
 SCAN_JS = r"""() => {
   const out = [], W = innerWidth, H = innerHeight;
   const ptr = e => e && getComputedStyle(e).cursor === 'pointer';
+  const handler = e => {
+    if (e.__wzc) return true;
+    const k = Object.keys(e).find(k => k.startsWith('__reactProps')), p = k ? e[k] : e._vei;
+    return !!p && ['onClick', 'onPointerDown', 'onPointerUp', 'onTouchStart', 'onTouchEnd', 'onMouseDown'].some(n => p[n]);
+  };
   for (const e of document.querySelectorAll('body *')) {
     if (out.length >= 35) break;
     const tag = e.tagName.toLowerCase(), role = e.getAttribute('role');
     const click = ['button', 'a', 'input', 'textarea', 'select', 'summary'].includes(tag)
       || ['button', 'tab', 'link', 'switch', 'menuitem'].includes(role) || e.onclick
       || (ptr(e) && !ptr(e.parentElement));
-    if (!click) continue;
-    const r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const r = e.getBoundingClientRect();
+    if (!click && !(handler(e) && r.width * r.height < W * H * 0.5)) continue;
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
     if (r.width < 14 || r.height < 14 || x < 0 || x > W || y < 0 || y > H) continue;
     const top = document.elementFromPoint(x, y);
     if (!top || !(e.contains(top) || top.contains(e))) continue;  // زیر پاپ‌آپ
@@ -190,6 +201,8 @@ async def scan_chat(s: Sess) -> list[dict]:
             raw, url = b.button, getattr(b.button, "url", None)
             if type(raw).__name__ in ("KeyboardButtonWebView", "KeyboardButtonSimpleWebView"):
                 add({"k": "webapp", "t": b.text})
+            elif url and worker.parse_app_link(url):
+                add({"k": "webapp", "t": b.text, "link": url})
             elif url:
                 tgt = chan_target(url)
                 if tgt:
@@ -200,29 +213,39 @@ async def scan_chat(s: Sess) -> list[dict]:
             tgt = chan_target(getattr(ent, "url", None) or txt)
             if tgt:
                 add({"k": "join", "t": tgt})
-    if s.mode == "app":
-        try:
-            from telethon import utils
-            from telethon.tl.functions.users import GetFullUserRequest
+    # منوی خود بات (دکمه‌ی منو + دستورها)
+    try:
+        from telethon import utils
+        from telethon.tl.functions.users import GetFullUserRequest
 
-            user = utils.get_input_user(await s.client.get_input_entity(s.bot))
-            full = await s.client(GetFullUserRequest(user))
-            mb = getattr(full.full_user.bot_info, "menu_button", None)
-            for cmd in (full.full_user.bot_info.commands or [])[:8]:
-                add({"k": "send", "t": "/" + cmd.command})
-            if getattr(mb, "url", None):
-                add({"k": "webapp", "t": "منوی بات", "menu": True})
-        except Exception:
-            pass
+        user = utils.get_input_user(await s.client.get_input_entity(s.bot))
+        info = (await s.client(GetFullUserRequest(user))).full_user.bot_info
+        mb = getattr(info, "menu_button", None)
+        if getattr(mb, "url", None):
+            add({"k": "webapp", "t": "منوی بات", "label": "منو: " + (getattr(mb, "text", "") or ""), "menu": True})
+        for cmd in (getattr(info, "commands", None) or [])[:8]:
+            add({"k": "send", "t": "/" + cmd.command, "label": f"/{cmd.command} {cmd.description}"})
+    except Exception:
+        pass
+    if s.mode == "app":
         items.sort(key=lambda i: i["k"] != "webapp")
-    else:
-        items = [i for i in items if i["k"] != "webapp"]
     return items
 
 
 async def scan_app(s: Sess) -> list[dict]:
     items = []
-    for el in await s.page.evaluate(SCAN_JS):
+    found = await s.page.evaluate(SCAN_JS)
+    for frame in s.page.frames[1:]:
+        try:
+            box = await (await frame.frame_element()).bounding_box()
+            if box and box["width"] > 40:
+                for el in await frame.evaluate(SCAN_JS):
+                    for key, off in (("x", "x"), ("l", "x"), ("y", "y"), ("top", "y")):
+                        el[key] += box[off]
+                    found.append(el)
+        except Exception:
+            pass
+    for el in found[:45]:
         tgt = chan_target(el["href"])
         items.append({**el, "k": "join", "t": tgt, "label": el["t"]} if tgt else {**el, "k": "el"})
     extra = await s.page.evaluate("() => window.__wz || {links: [], main: null}")
@@ -259,7 +282,8 @@ async def open_app(s: Sess, it: dict):
         from playwright.async_api import async_playwright
     except ImportError:
         raise RuntimeError("Playwright نصب نیست (باید با Dockerfile دیپلوی بشه)")
-    step = {"menu": True} if it.get("menu") else {"button": it["t"]}
+    step = ({"menu": True} if it.get("menu") else
+            {"link": it["link"]} if it.get("link") else {"button": it["t"]})
     url = await worker.webview_url(s.client, s.bot, step, "")
     await worker.WEB_SEM.acquire()
     s.holds_sem = True
@@ -307,7 +331,10 @@ async def do_item(s: Sess, it: dict) -> list[str]:
             s.chat_steps.append({"do": "join", "targets": [it["t"]], "label": "جوین " + it["t"][:30]})
         return notes
     if k == "el":
-        await app_act(s, element_action(it))
+        await s.page.touchscreen.tap(it["x"], it["y"])
+        await worker.settle(s.page)
+        await asyncio.sleep(2)
+        s.actions.append(element_action(it))
         return []
     if k == "send":
         await s.client.send_message(s.bot, it["t"])
