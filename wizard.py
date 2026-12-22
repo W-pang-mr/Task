@@ -122,18 +122,11 @@ async def close_sess(uid: int):
         return
     if s.task and s.task is not asyncio.current_task():
         s.task.cancel()
-    for closer in (
-        (s.browser.close() if s.browser else None),
-        (s.pw.stop() if s.pw else None),
-        s.client.disconnect(),
-    ):
-        if closer:
-            try:
-                await closer
-            except Exception:
-                pass
-    if s.holds_sem:
-        worker.WEB_SEM.release()
+    await close_browser(s)
+    try:
+        await s.client.disconnect()
+    except Exception:
+        pass
 
 
 async def watchdog(uid: int):
@@ -277,28 +270,70 @@ async def on_popup(s: Sess, p):
         pass
 
 
+async def close_browser(s: Sess):
+    """مرورگر رو می‌بنده و قفل رو آزاد می‌کنه (بعد از خطا هم)."""
+    for closer in ((s.browser.close() if s.browser else None), (s.pw.stop() if s.pw else None)):
+        if closer:
+            try:
+                await asyncio.wait_for(closer, 10)
+            except Exception:
+                pass
+    s.pw = s.browser = s.ctx = s.page = s.cdp = None
+    s.in_app = False
+    if s.holds_sem:
+        s.holds_sem = False
+        worker.WEB_SEM.release()
+
+
 async def open_app(s: Sess, it: dict):
     try:
         from playwright.async_api import async_playwright
     except ImportError:
-        raise RuntimeError("Playwright نصب نیست (باید با Dockerfile دیپلوی بشه)")
+        raise RuntimeError("Playwright نصب نیست! این سرویس باید از نوع Docker باشه (نه Python)")
+
+    async def stage(title: str, job, timeout: int):
+        try:
+            await s.tgbot.send_message(s.uid, f"⏳ {title}...")
+        except Exception:
+            pass
+        s.last = time.time()
+        try:
+            return await asyncio.wait_for(job, timeout)
+        except asyncio.TimeoutError:
+            raise RuntimeError(f"مرحله «{title}» بیشتر از {timeout} ثانیه طول کشید")
+        except Exception as e:
+            raise RuntimeError(f"مرحله «{title}»: {type(e).__name__}: {str(e)[:300]}")
+
+    await close_browser(s)
     step = ({"menu": True} if it.get("menu") else
             {"link": it["link"]} if it.get("link") else {"button": it["t"]})
-    url = await worker.webview_url(s.client, s.bot, step, "")
-    await worker.WEB_SEM.acquire()
-    s.holds_sem = True
-    s.pw = await async_playwright().start()
-    s.browser = await s.pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
-    s.ctx = await s.browser.new_context(
-        user_agent=worker.MOBILE_UA, viewport={"width": 390, "height": 844},
-        is_mobile=True, has_touch=True, device_scale_factor=2, proxy=worker.pw_proxy(s.row["proxy"]),
-    )
-    await s.ctx.add_init_script(BRIDGE_JS)
-    s.page = await s.ctx.new_page()
-    s.cdp = await s.ctx.new_cdp_session(s.page)
-    s.ctx.on("page", lambda p: asyncio.create_task(on_popup(s, p)))
-    await s.page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    await asyncio.sleep(8)
+    try:
+        url = await stage("۱/۳ گرفتن لینک مینی‌اپ از تلگرام", worker.webview_url(s.client, s.bot, step, ""), 45)
+        await stage("منتظر آزاد شدن مرورگر (اگه سفارشی در حال اجراست)", worker.WEB_SEM.acquire(), 120)
+        s.holds_sem = True
+
+        async def launch():
+            s.pw = await async_playwright().start()
+            s.browser = await s.pw.chromium.launch(args=[
+                "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+                "--no-zygote", "--renderer-process-limit=1",
+            ])
+            s.ctx = await s.browser.new_context(
+                user_agent=worker.MOBILE_UA, viewport={"width": 390, "height": 844},
+                is_mobile=True, has_touch=True, proxy=worker.pw_proxy(s.row["proxy"]),
+            )
+            await s.ctx.add_init_script(BRIDGE_JS)
+            s.page = await s.ctx.new_page()
+            s.cdp = await s.ctx.new_cdp_session(s.page)
+            s.ctx.on("page", lambda p: asyncio.create_task(on_popup(s, p)))
+
+        await stage("۲/۳ روشن کردن مرورگر", launch(), 60)
+        await stage("۳/۳ لود صفحه‌ی مینی‌اپ", s.page.goto(url, wait_until="domcontentloaded", timeout=60000), 70)
+        await worker.settle(s.page)
+        await asyncio.sleep(6)
+    except BaseException:
+        await close_browser(s)
+        raise
     s.in_app = True
     s.webapp = step
     return []
