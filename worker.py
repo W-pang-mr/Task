@@ -51,7 +51,7 @@ def validate(d) -> str | None:
             return "مرحله wait باید sec:[کمترین, بیشترین] داشته باشه."
         if s["do"] in ("click_button", "send") and not s.get("text"):
             return f"مرحله {s['do']} باید text داشته باشه."
-        if s["do"] in ("open_webapp", "webapp_http") and not (s.get("app") or s.get("button") or s.get("menu")):
+        if s["do"] in ("open_webapp", "webapp_http") and not (s.get("app") or s.get("button") or s.get("menu") or s.get("link")):
             return f"مرحله {s['do']} باید یکی از app یا button یا menu رو داشته باشه."
         if s["do"] == "join" and not (isinstance(s.get("targets"), list) and s["targets"]):
             return "مرحله join باید لیست targets داشته باشه (یوزرنیم یا لینک کانال‌ها)."
@@ -194,6 +194,38 @@ MOBILE_UA = (
 )
 
 
+def parse_app_link(url: str):
+    """دکمه‌های لینکی که در اصل مینی‌اپ باز می‌کنن."""
+    m = re.match(r"(?:https?://)?(?:t|telegram)\.me/([A-Za-z0-9_]+)(?:/([A-Za-z0-9_]+))?/?(?:\?(.*))?$", url or "")
+    if not m:
+        return None
+    name, app, query = m.groups()
+    q = dict(p.split("=", 1) for p in (query or "").split("&") if "=" in p)
+    has_startapp = "startapp" in (query or "")
+    if app and not app.isdigit() and (name.lower().endswith("bot") or has_startapp):
+        return {"bot": name, "app": app, "param": q.get("startapp", "")}
+    if not app and has_startapp:
+        return {"bot": name, "app": None, "param": q.get("startapp", "")}
+    return None
+
+
+async def direct_app_url(client, link: dict, param: str) -> str:
+    from telethon import utils
+    from telethon.tl.functions.messages import RequestAppWebViewRequest, RequestMainWebViewRequest
+    from telethon.tl.types import InputBotAppShortName
+
+    peer = await client.get_input_entity(link["bot"])
+    user = utils.get_input_user(peer)
+    if link["app"]:
+        res = await client(RequestAppWebViewRequest(
+            peer=peer, app=InputBotAppShortName(bot_id=user, short_name=link["app"]),
+            platform="android", write_allowed=True, start_param=param or None,
+        ))
+    else:
+        res = await client(RequestMainWebViewRequest(peer=peer, bot=user, platform="android", start_param=param or None))
+    return res.url
+
+
 async def webview_url(client, bot, step, ref) -> str:
     """از طرف اکانت، لینک مینی‌اپ (با اطلاعات لاگین) رو از تلگرام می‌گیره."""
     from telethon import utils
@@ -216,11 +248,20 @@ async def webview_url(client, bot, step, ref) -> str:
         ))
         return res.url
 
+    if step.get("link"):
+        link = parse_app_link(step["link"])
+        if not link:
+            raise RuntimeError(f"لینک مینی‌اپ نامعتبره: {step['link']}")
+        return await direct_app_url(client, link, param if "start_param" in step else link["param"])
+
     seen = []
     if step.get("button"):  # دکمه‌ی وب‌اپ توی پیام‌های بات
         msg, btn = await find_button(client, bot, step["button"])
         if msg and getattr(btn.button, "url", None):
             raw = btn.button
+            link = parse_app_link(raw.url)
+            if link:
+                return await direct_app_url(client, link, param if "start_param" in step else link["param"])
             if type(raw).__name__ == "KeyboardButtonSimpleWebView":
                 res = await client(RequestSimpleWebViewRequest(bot=user, platform="android", url=raw.url))
             else:
@@ -312,10 +353,11 @@ async def smart_click(page, text, xy=None):
     for exact in (True, False):
         for frame in page.frames:
             try:
-                loc = frame.get_by_text(text, exact=exact).first
-                if await loc.count():
-                    await loc.click(timeout=4000)
-                    return
+                loc = frame.get_by_text(text, exact=exact)
+                for i in range(min(await loc.count(), 8)):
+                    if await loc.nth(i).is_visible():
+                        await loc.nth(i).click(timeout=4000)
+                        return
             except Exception:
                 pass
     if xy:
@@ -621,14 +663,35 @@ async def do_step(client, bot, step, ref, proxy=None):
         url = await webview_url(client, bot, step, ref)
         return await webapp_http(url, proxy, step, ref)
     elif act == "click_button":
-        msg, btn = await find_button(client, bot, step["text"])
-        if not msg:
-            raise RuntimeError(f"دکمه پیدا نشد: {step['text']} | دکمه‌های دیده‌شده: {btn}")
+        msg, btn = await find_button(client, bot, step["text"], timeout=12)
+        if msg:
+            try:
+                await btn.click()
+            except Exception as e:
+                if "Timeout" not in type(e).__name__:
+                    raise
+            return []
+        seen = ", ".join(list(dict.fromkeys(btn))[:10])
         try:
-            await btn.click()
+            return await click_in_app(client, bot, step["text"], ref, proxy)
         except Exception as e:
-            if "Timeout" not in type(e).__name__:
-                raise
+            if step.get("optional"):
+                return [f"دکمه «{step['text']}» نبود، رد شد"]
+            raise RuntimeError(f"دکمه «{step['text']}» نه توی چت بود نه توی مینی‌اپ ({str(e)[:100]}). دکمه‌های چت: {seen}")
+
+
+async def click_in_app(client, bot, text, ref, proxy) -> list[str]:
+    opener = {"menu": True}
+    for m in await client.get_messages(bot, limit=8):
+        for b in ([] if m.out else _flat_buttons(m)):
+            if type(b.button).__name__ in ("KeyboardButtonWebView", "KeyboardButtonSimpleWebView"):
+                opener = {"button": b.text}
+                break
+        if "button" in opener:
+            break
+    url = await webview_url(client, bot, opener, ref)
+    notes = await browse(url, proxy, {"actions": [{"click": text}, {"wait": 3}]})
+    return [f"«{text}» داخل مینی‌اپ زده شد"] + notes
 
 
 STEP_FA = {
@@ -707,7 +770,7 @@ async def run_order(key: str, ref: str, count: int, notify):
             except FloodWaitError as e:
                 status, detail = "failed", f"FloodWait {e.seconds}s"
             except Exception as e:
-                status, detail = "failed", repr(e)[:300]
+                status, detail = "failed", (str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}")[:600]
             await db.pool.execute(
                 "UPDATE tasks SET status=$4, detail=$5, created_at=now() WHERE account_id=$1 AND bot_key=$2 AND ref=$3",
                 row["id"], key, ref, status, detail,
