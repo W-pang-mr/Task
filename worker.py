@@ -244,7 +244,7 @@ async def webview_url(client, bot, step, ref) -> str:
     if step.get("app"):  # لینک مستقیم t.me/bot/app?startapp=...
         res = await client(RequestAppWebViewRequest(
             peer=peer, app=InputBotAppShortName(bot_id=user, short_name=step["app"]),
-            platform="android", write_allowed=True, start_param=param,
+            platform="android", write_allowed=True, start_param=param or None,
         ))
         return res.url
 
@@ -265,7 +265,7 @@ async def webview_url(client, bot, step, ref) -> str:
             if type(raw).__name__ == "KeyboardButtonSimpleWebView":
                 res = await client(RequestSimpleWebViewRequest(bot=user, platform="android", url=raw.url))
             else:
-                extra = {"start_param": param} if "start_param" in step else {}
+                extra = {"start_param": param} if "start_param" in step and param else {}
                 res = await client(RequestWebViewRequest(
                     peer=peer, bot=user, platform="android", url=raw.url, **extra,
                 ))
@@ -279,7 +279,7 @@ async def webview_url(client, bot, step, ref) -> str:
     if not url:
         raise RuntimeError(f"دکمه‌ی وب‌اپ و منوی بات پیدا نشد. دکمه‌های دیده‌شده: {seen}")
     res = await client(RequestWebViewRequest(
-        peer=peer, bot=user, platform="android", from_bot_menu=True, url=url, start_param=param,
+        peer=peer, bot=user, platform="android", from_bot_menu=True, url=url, start_param=param or None,
     ))
     return res.url
 
