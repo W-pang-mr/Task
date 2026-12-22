@@ -426,11 +426,15 @@ async def browse(url: str, proxy, step) -> list[str]:
             try:
                 ctx = await browser.new_context(
                     user_agent=MOBILE_UA, viewport={"width": 390, "height": 844},
-                    is_mobile=True, has_touch=True, proxy=pw_proxy(proxy),
+                    is_mobile=True, has_touch=True, proxy=pw_proxy(proxy), reduced_motion="reduce",
                 )
                 page = await ctx.new_page()
                 cdp = await ctx.new_cdp_session(page)
-                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                await page.goto(url, wait_until="commit", timeout=90000)
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=60000)
+                except Exception:
+                    pass  # کند بودن لود نباید کل کار رو خراب کنه
                 lo, hi = step.get("wait", [8, 15])
                 await asyncio.sleep(random.uniform(lo, hi))
                 await run_actions(page, cdp, step.get("actions", []), notes)
