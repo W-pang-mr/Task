@@ -287,37 +287,87 @@ def _rng(v, default):
     return (v, v) if isinstance(v, (int, float)) else tuple(v)
 
 
+SCROLL_JS = """(dy) => {
+  const main = document.scrollingElement;
+  const els = [...document.querySelectorAll('*')].filter(e => e.scrollHeight > e.clientHeight + 40
+    && /(auto|scroll)/.test(getComputedStyle(e).overflowY));
+  els.sort((a, b) => b.clientHeight * b.clientWidth - a.clientHeight * a.clientWidth);
+  for (const e of [...els, main]) { const y = e.scrollTop; e.scrollBy(0, dy); if (e.scrollTop !== y) return; }
+}"""
+
+
+async def settle(page):
+    try:
+        await page.wait_for_load_state("networkidle", timeout=4000)
+    except Exception:
+        pass
+
+
+async def smart_click(page, text, xy=None):
+    """اول با متن (توی همه‌ی فریم‌ها)، اگه نشد با مختصات."""
+    try:
+        await page.get_by_text(text).first.wait_for(timeout=7000)
+    except Exception:
+        pass
+    for exact in (True, False):
+        for frame in page.frames:
+            try:
+                loc = frame.get_by_text(text, exact=exact).first
+                if await loc.count():
+                    await loc.click(timeout=4000)
+                    return
+            except Exception:
+                pass
+    if xy:
+        await page.touchscreen.tap(*xy)
+        return
+    raise RuntimeError(f"توی مینی‌اپ پیدا نشد: {text}")
+
+
 async def run_actions(page, cdp, actions, notes):
     for act in actions:
         pause = (1, 3)
-        if "click" in act:
-            await page.get_by_text(act["click"]).first.click(timeout=15000)
-        elif "tap" in act:
-            x, y = act["tap"]
-            await page.touchscreen.tap(x, y)
-            pause = (0.05, 0.15)
-        elif "key" in act:
-            await page.keyboard.press(act["key"])
-            pause = (0.05, 0.15)
-        elif "swipe" in act:
-            dx, dy = DIRS[act["swipe"]]
-            d = act.get("dist", 150)
-            await touch_swipe(cdp, 195, 420, dx * d, dy * d)
-            pause = (0.05, 0.15)
-        elif "wait" in act:
-            await asyncio.sleep(random.uniform(*_rng(act["wait"], (1, 1))))
-            continue
-        elif "repeat" in act:
-            for _ in range(int(act["repeat"])):
-                await run_actions(page, cdp, act["actions"], notes)
-            pause = (0.05, 0.15)
-        elif "repeat_until" in act:  # تکرار تا وقتی که این متن توی صفحه ظاهر بشه
-            for _ in range(int(act.get("max", 30))):
-                if act["repeat_until"] in await body_text(page):
-                    break
-                await run_actions(page, cdp, act["actions"], notes)
-        elif act.get("dump"):
-            notes.append("📄 " + await page_text(page))
+        try:
+            if "click" in act:
+                await smart_click(page, act["click"], act.get("xy"))
+                await settle(page)
+            elif "tap" in act:
+                await page.touchscreen.tap(*act["tap"])
+                pause = (0.2, 0.4)
+            elif "key" in act:
+                await page.keyboard.press(act["key"])
+                pause = (0.05, 0.15)
+            elif "type" in act:
+                await page.keyboard.type(act["type"], delay=80)
+            elif "swipe" in act:
+                dx, dy = DIRS[act["swipe"]]
+                d = act.get("dist", 150)
+                await touch_swipe(cdp, 195, 420, dx * d, dy * d)
+                pause = (0.05, 0.15)
+            elif "scroll" in act:
+                await page.evaluate(SCROLL_JS, act["scroll"])
+                pause = (0.5, 1)
+            elif "back" in act or "main_button" in act:  # دکمه‌های خود تلگرام
+                ev = "back_button_pressed" if "back" in act else "main_button_pressed"
+                await page.evaluate("e => window.Telegram?.WebView?.receiveEvent(e)", ev)
+                await settle(page)
+            elif "wait" in act:
+                await asyncio.sleep(random.uniform(*_rng(act["wait"], (1, 1))))
+                continue
+            elif "repeat" in act:
+                for _ in range(int(act["repeat"])):
+                    await run_actions(page, cdp, act["actions"], notes)
+                pause = (0.05, 0.15)
+            elif "repeat_until" in act:
+                for _ in range(int(act.get("max", 30))):
+                    if act["repeat_until"] in await body_text(page):
+                        break
+                    await run_actions(page, cdp, act["actions"], notes)
+            elif act.get("dump"):
+                notes.append("📄 " + await page_text(page))
+        except Exception:
+            if not act.get("optional"):
+                raise
         await asyncio.sleep(random.uniform(*_rng(act.get("pause"), pause)))
 
 
